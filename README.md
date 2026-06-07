@@ -1,6 +1,6 @@
 # Claude Code VPS Setup
 
-One-command setup for a secure Hostinger VPS (Ubuntu 22.04/24.04/26.04) fully configured for [Claude Code](https://claude.ai) development.
+One-command setup for a secure Hostinger VPS (Ubuntu 22.04/24.04/26.04, Debian 11/12) fully configured for [Claude Code](https://claude.ai) development.
 
 ## Quick Start
 
@@ -128,7 +128,7 @@ Detach with `Ctrl+b d`, re-attach with `tmux attach -t claude`. See `man tmux` f
 ```
 Developer (Termius iOS/Windows)
   ↓ SSH (port 22, protected by fail2ban)
-Hostinger VPS (Ubuntu 22.04/24.04/26.04, amd64)
+Hostinger VPS (Ubuntu 22.04/24.04/26.04, Debian 11/12, amd64)
   ├── User: dev (no sudo, SSH-key only, password locked)
   ├── Connectivity: SSH (22/tcp) + mosh (60000-61000/udp)
   ├── tmux (mobile-optimized) → claude
@@ -143,7 +143,7 @@ Go 1.26, Java 25, Node 24, Python 3.11, Bun 1.3.14, .NET 10 LTS,
 
 | Decision | Choice | Why |
 |----------|--------|-----|
-| OS / arch | Ubuntu 22.04 / 24.04 / 26.04, amd64 | All major VPS providers default here |
+| OS / arch | Ubuntu 22.04 / 24.04 / 26.04, Debian 11 / 12, amd64 | All major VPS providers default here |
 | User | `dev` (no sudo, password locked) | Claude Code should never run as root |
 | Auth | SSH key only | Password login disabled; access gated by SSH login to VPS |
 | Remote shell | SSH + mosh | mosh survives roaming / flaky Wi-Fi; both use the same key |
@@ -176,7 +176,7 @@ Removes everything the setup script installed. Prompts before proceeding. Option
 
 ## Requirements
 
-- Ubuntu 22.04, 24.04, or 26.04
+- Ubuntu 22.04, 24.04, or 26.04, or Debian 11/12
 - Root access (script runs as root, creates non-root `dev` user)
 - SSH access to the VPS
 

@@ -9,15 +9,15 @@
 #   LSP       : gopls, jdtls, pyright, typescript-language-server
 #   Tools     : ripgrep, fd, bat, jq, shellcheck
 #   Dev Tool  : Claude Code (native installer)
-# Tested on: Ubuntu 22.04 / 24.04 / 26.04
+# Tested on: Ubuntu 22.04 / 24.04 / 26.04, Debian 11 / 12
 # ============================================================
 
 set -euo pipefail
 
 # ── Unattended execution ─────────────────────────────────
 # Keep apt and dpkg fully non-interactive. DEBIAN_FRONTEND alone isn't
-# enough on newer Ubuntu releases — needrestart prompts "Which services to restart?"
-# during upgrades. Configure it to auto-restart everything.
+# enough on newer Debian/Ubuntu releases — needrestart prompts
+# "Which services to restart?". Configure it to auto-restart everything.
 export DEBIAN_FRONTEND=noninteractive
 export DEBIAN_PRIORITY=critical
 if [ -d /etc/needrestart ]; then
@@ -38,7 +38,7 @@ print_warning() { echo -e "${YELLOW}[!]${NC} $1"; }
 print_error()   { echo -e "${RED}[✗]${NC} $1"; }
 
 # ── Apt wrappers ─────────────────────────────────────────
-# `apt update` can race against Ubuntu mirror syncs and fail with
+# `apt update` can race against Debian/Ubuntu mirror syncs and fail with
 # "File has unexpected size (X != Y). Mirror sync in progress?".
 # Retry with exponential backoff; clear the partial lists between
 # attempts so the next try starts clean. Bail out loudly if it keeps
@@ -165,13 +165,47 @@ if [ -r /etc/os-release ]; then
     # shellcheck disable=SC1091
     . /etc/os-release
 else
-    print_error "/etc/os-release is required to resolve Ubuntu repo URLs"
+    print_error "/etc/os-release is required to resolve distro package repo URLs"
     exit 1
 fi
 
-if [ "${VERSION_ID:-}" != "22.04" ] && [ "${VERSION_ID:-}" != "24.04" ] && [ "${VERSION_ID:-}" != "26.04" ]; then
-    print_warning "Unsupported Ubuntu version ${VERSION_ID:-unknown}. The script is tested on 22.04, 24.04, and 26.04."
+OS_ID="${ID:-unknown}"
+OS_ID_LIKE="${ID_LIKE:-}"
+OS_VERSION="${VERSION_ID:-unknown}"
+OS_CODENAME="${VERSION_CODENAME:-}"
+
+if [ "$OS_ID" = "ubuntu" ] || [[ " $OS_ID_LIKE " == *" ubuntu "* ]]; then
+    LINUX_FAMILY="ubuntu"
+elif [ "$OS_ID" = "debian" ] || [[ " $OS_ID_LIKE " == *" debian "* ]]; then
+    LINUX_FAMILY="debian"
+else
+    print_error "Unsupported distro '${OS_ID}'. Supported families: Ubuntu, Debian."
+    exit 1
 fi
+
+case "$LINUX_FAMILY" in
+    ubuntu)
+        if [ "$OS_VERSION" != "22.04" ] && [ "$OS_VERSION" != "24.04" ] && [ "$OS_VERSION" != "26.04" ]; then
+            print_warning "Unsupported Ubuntu version ${OS_VERSION:-unknown}. The script is validated on 22.04, 24.04, and 26.04."
+        fi
+        ;;
+    debian)
+        if [ "$OS_VERSION" != "11" ] && [ "$OS_VERSION" != "12" ]; then
+            print_warning "Unsupported Debian version ${OS_VERSION:-unknown}. The script is validated on 11 and 12."
+        fi
+        ;;
+    *)
+        print_error "Unsupported Linux family '$LINUX_FAMILY'."
+        exit 1
+        ;;
+esac
+
+if [ -z "$OS_CODENAME" ]; then
+    print_error "VERSION_CODENAME is missing from /etc/os-release. A codename is required for third-party repos."
+    exit 1
+fi
+
+print_status "Detected ${LINUX_FAMILY^} (${OS_ID:-unknown} ${OS_VERSION:-unknown}, codename: ${OS_CODENAME})"
 
 # --- Check root ---
 if [ "$EUID" -ne 0 ]; then
@@ -245,14 +279,9 @@ install_go_cli_tool() {
 }
 
 # Adoptium (Temurin JDK) — provides temurin-<N>-jdk packages
-if [ -z "${VERSION_CODENAME:-}" ]; then
-    print_error "VERSION_CODENAME is missing from /etc/os-release"
-    exit 1
-fi
-
 curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public \
     | gpg --dearmor --yes -o /etc/apt/keyrings/adoptium.gpg
-echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" \
+echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${OS_CODENAME} main" \
     > /etc/apt/sources.list.d/adoptium.list
 
 # GitHub CLI — provides `gh`
@@ -264,8 +293,12 @@ echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githu
 
 # Microsoft — provides powershell (the packages-microsoft-prod.deb
 # writes /etc/apt/sources.list.d/microsoft-prod.list itself)
-UBUNTU_VER_ID="${VERSION_ID:-}"
-download_file "https://packages.microsoft.com/config/ubuntu/${UBUNTU_VER_ID}/packages-microsoft-prod.deb" \
+MSFT_REPO_VER="$OS_VERSION"
+if [ "$LINUX_FAMILY" = "debian" ]; then
+    MSFT_REPO_VER="${MSFT_REPO_VER%%.*}"
+fi
+
+download_file "https://packages.microsoft.com/config/${LINUX_FAMILY}/${MSFT_REPO_VER}/packages-microsoft-prod.deb" \
     /tmp/packages-microsoft-prod.deb
 apt install -y /tmp/packages-microsoft-prod.deb
 rm -f /tmp/packages-microsoft-prod.deb
@@ -928,7 +961,7 @@ done
 
 apt install -y "${DEV_APT_PKGS[@]}"
 
-# Symlink fd and bat (Ubuntu names them differently)
+# Symlink fd and bat (Debian/Ubuntu package names differ)
 ln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
 ln -sf /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true
 
@@ -1188,11 +1221,11 @@ apt install -y gh
 print_status "GitHub CLI (gh) installed"
 
 # ── PowerShell (apt) + .NET SDK LTS (official installer) ──
-# PowerShell lives only in Microsoft's apt repo, but Ubuntu naming varies by
-# release (`ubuntu` vs `microsoft` package naming); use Microsoft's official
-# dotnet-install.sh for .NET 10 on 22.04/24.04/26.04 for consistent behavior.
+# PowerShell lives in Microsoft's apt repo, and .NET install is done via
+# Microsoft's official dotnet-install.sh for consistent behavior across Ubuntu
+# and Debian.
 # which pulls signed binaries from dot.net/v1 and is version-pinned by
-# --channel. PowerShell stays on apt since Ubuntu doesn't ship it.
+# --channel. PowerShell stays on apt since Ubuntu and Debian don't ship it.
 print_status "Installing .NET ${DOTNET_LTS_VERSION} LTS + PowerShell..."
 
 # Microsoft apt repo was registered up top; PowerShell is a plain install.
@@ -1289,7 +1322,7 @@ alias ports='ss -tulpn'
 alias myip='curl -s ifconfig.me; echo'
 alias path='echo $PATH | tr : "\n"'
 
-# cat → bat (Ubuntu installs as batcat; we symlinked /usr/local/bin/bat)
+# cat → bat (Debian/Ubuntu install as batcat; we symlink /usr/local/bin/bat)
 command -v bat >/dev/null 2>&1 && alias cat='bat --paging=never'
 # ls → eza not installed by default; stick with ls
 
