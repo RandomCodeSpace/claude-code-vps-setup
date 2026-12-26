@@ -39,12 +39,24 @@ list_installed_packages() {
     fi
 }
 
-# Packages that apt refuses to remove (essential/protected) and what they need.
-# On a minimal image the setup can pull in one of them, for example e2fsprogs.
+# Packages that the reset skips, with the packages that they need:
+# - kernels, because a system update between two setup runs can add one
+# - packages that apt or dnf refuses to remove (essential/protected). On a
+#   minimal image the setup can pull in one of them, for example e2fsprogs.
 list_protected_packages() {
-    [ "$PKG_MANAGER" = "apt" ] || return 0
+    if [ "$PKG_MANAGER" != "apt" ]; then
+        local roots
+        mapfile -t roots < <(
+            list_installed_packages | grep '^kernel'
+            cat /etc/dnf/protected.d/*.conf 2>/dev/null
+        )
+        printf '%s\n' "${roots[@]}"
+        "$PKG_MANAGER" -q --disablerepo='*' repoquery --installed --requires \
+            --resolve --recursive --qf '%{name}\n' "${roots[@]}"
+        return
+    fi
     dpkg-query -W -f='${Package} ${Essential}${Protected}${Important}\n' \
-        | awk '$2 ~ /yes/ {print $1}' \
+        | awk '$2 ~ /yes/ || $1 ~ /^linux-(image|modules|headers)-/ {print $1}' \
         | xargs apt-cache depends --installed --recurse --no-recommends --no-suggests \
             --no-conflicts --no-breaks --no-replaces --no-enhances \
         | grep '^[a-z0-9]'
@@ -60,7 +72,7 @@ pm_remove() {
 
 pm_autoremove() {
     if [ "$PKG_MANAGER" = "apt" ]; then
-        apt autoremove -y
+        apt autoremove -y -o 'APT::NeverAutoRemove::=^linux-(image|modules|headers)-.*'
     else
         "$PKG_MANAGER" autoremove -y
     fi
@@ -357,8 +369,8 @@ done
 # 19. Installed packages
 # ============================================================
 if [ -f "$MANIFEST" ]; then
-    # Never remove a package that was there before the setup. Skip unknown and
-    # protected names too: one of them makes apt refuse the whole list.
+    # Never remove a kernel or a package that was there before the setup. Skip
+    # unknown and protected names too: one of them makes apt refuse the whole list.
     PRE_EXISTING="/var/lib/vps-setup/pre-existing-packages.list"
     touch "$PRE_EXISTING"
     export LC_ALL=C

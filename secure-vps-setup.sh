@@ -9,7 +9,8 @@
 #   LSP       : gopls, jdtls, pyright, typescript-language-server
 #   Tools     : ripgrep, fd, bat, jq, shellcheck
 #   Dev Tool  : Claude Code (native installer)
-# Tested on: Ubuntu 22.04 / 24.04 / 26.04, Debian 11 / 12 / 13, AlmaLinux/Rocky 10
+# Tested on: Ubuntu 24.04, Debian 13, AlmaLinux 10, Rocky 10
+# Supported, but not tested: Ubuntu 22.04 / 26.04, Debian 11 / 12
 # ============================================================
 
 set -euo pipefail
@@ -354,14 +355,18 @@ fi
 
     case "$LINUX_FAMILY" in
         ubuntu)
-            if [ "$OS_VERSION" != "22.04" ] && [ "$OS_VERSION" != "24.04" ] && [ "$OS_VERSION" != "26.04" ]; then
-                print_warning "Unsupported Ubuntu version ${OS_VERSION:-unknown}. The script is validated on 22.04, 24.04, and 26.04."
-            fi
+            case "$OS_VERSION" in
+                24.04) ;;
+                22.04|26.04) print_warning "Ubuntu $OS_VERSION is supported, but not tested. The tested version is 24.04." ;;
+                *) print_warning "Unsupported Ubuntu version $OS_VERSION. Tested: 24.04. Supported without a test: 22.04, 26.04." ;;
+            esac
         ;;
     debian)
-        if [ "$OS_VERSION" != "11" ] && [ "$OS_VERSION" != "12" ] && [ "$OS_VERSION" != "13" ]; then
-            print_warning "Unsupported Debian version ${OS_VERSION:-unknown}. The script is validated on 11, 12, and 13."
-        fi
+        case "$OS_VERSION" in
+            13) ;;
+            11|12) print_warning "Debian $OS_VERSION is supported, but not tested. The tested version is 13." ;;
+            *) print_warning "Unsupported Debian version $OS_VERSION. Tested: 13. Supported without a test: 11, 12." ;;
+        esac
         ;;
         rhel)
             print_status "Detected RHEL-family distro: ${OS_ID:-unknown} ${OS_VERSION:-unknown}."
@@ -767,6 +772,27 @@ print_status "rkhunter installed — weekly scans enabled"
 # ============================================================
 # 3. Firewall (Ubuntu/Debian: UFW, RHEL: firewalld)
 # ============================================================
+# Print each port where SSH listens, one per line. "ListenAddress host:port"
+# and a systemd socket can set ports that the "port" lines do not show.
+list_ssh_ports() {
+    mkdir -p /run/sshd   # sshd -T stops without it when SSH is socket-activated
+    {
+        sshd -T | awk '$1 == "port" || $1 == "listenaddress" {print $2}'
+        for unit in ssh.socket sshd.socket; do
+            if systemctl is-active --quiet "$unit"; then
+                systemctl show -p Listen --value "$unit" | awk '{print $1}'
+            fi
+        done
+    } 2>/dev/null | sed 's/.*://' | grep -E '^[0-9]+$' | sort -un
+}
+mapfile -t SSH_PORTS < <(list_ssh_ports)
+if [ "${#SSH_PORTS[@]}" -eq 0 ]; then
+    print_warning "Could not read the SSH port from sshd — using 22"
+    SSH_PORTS=(22)
+fi
+SSH_PORT_LIST="$(IFS=,; echo "${SSH_PORTS[*]}")"
+print_status "SSH port(s): $SSH_PORT_LIST"
+
 if [ "$PKG_MANAGER" = "apt" ]; then
     print_status "Configuring UFW firewall..."
     install_system_packages ufw
@@ -776,7 +802,9 @@ if [ "$PKG_MANAGER" = "apt" ]; then
     ufw default allow outgoing
 
     # Allow SSH (important! don't lock yourself out)
-    ufw allow 22/tcp comment 'SSH'
+    for port in "${SSH_PORTS[@]}"; do
+        ufw allow "$port/tcp" comment 'SSH'
+    done
 
     # Allow mosh (UDP 60000-61000, one port per concurrent session)
     ufw allow 60000:61000/udp comment 'mosh'
@@ -792,7 +820,7 @@ if [ "$PKG_MANAGER" = "apt" ]; then
     ufw --force enable
     ufw status verbose
 
-    print_status "UFW enabled — SSH (22), mosh (60000-61000/udp), HTTP (80), HTTPS (443) allowed"
+    print_status "UFW enabled — SSH (${SSH_PORT_LIST}), mosh (60000-61000/udp), HTTP (80), HTTPS (443) allowed"
     print_warning "If you need other ports, run: sudo ufw allow <port>/tcp"
 else
     print_status "Configuring firewalld firewall..."
@@ -806,6 +834,12 @@ else
     fi
     FIREWALL_ZONE="${FIREWALL_ZONE:-$(firewall-offline-cmd --get-default-zone)}"
     "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-service=ssh
+    for port in "${SSH_PORTS[@]}"; do
+        # The ssh service covers port 22.
+        if [ "$port" != 22 ]; then
+            "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-port="$port/tcp"
+        fi
+    done
     "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-port=60000-61000/udp
     "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-service=http
     "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-service=https
@@ -813,7 +847,7 @@ else
     systemctl enable firewalld
     systemctl start firewalld || true
     if firewall-cmd --reload; then
-        print_status "firewalld enabled for zone '$FIREWALL_ZONE' with SSH, mosh (60000-61000/udp), HTTP, HTTPS"
+        print_status "firewalld enabled for zone '$FIREWALL_ZONE' with SSH (${SSH_PORT_LIST}), mosh (60000-61000/udp), HTTP, HTTPS"
     else
         print_warning "firewalld is NOT running. The rules are saved and apply when it starts."
     fi
@@ -827,7 +861,7 @@ print_status "Installing fail2ban..."
 install_system_packages fail2ban
 
 # Create local config (overrides without touching defaults)
-cat > /etc/fail2ban/jail.local << 'JAIL'
+cat > /etc/fail2ban/jail.local << JAIL
 [DEFAULT]
 # Ban for 1 hour after 5 failed attempts within 10 minutes
 bantime  = 3600
@@ -838,7 +872,7 @@ backend = systemd
 
 [sshd]
 enabled  = true
-port     = ssh
+port     = ${SSH_PORT_LIST}
 filter   = sshd
 maxretry = 3
 bantime  = 3600
@@ -1833,9 +1867,9 @@ echo "  ────────────────────────
 echo "  ClamAV     : $(service_state "$CLAMD_SERVICE") — daily scans at midnight"
 echo "  rkhunter   : Active — weekly scans"
 if [ "$PKG_MANAGER" = "apt" ]; then
-    echo "  Firewall   : UFW ${FIREWALL_STATE} — SSH (22/tcp), mosh (60000-61000/udp), HTTP (80/tcp), HTTPS (443/tcp)"
+    echo "  Firewall   : UFW ${FIREWALL_STATE} — SSH (${SSH_PORT_LIST}/tcp), mosh (60000-61000/udp), HTTP (80/tcp), HTTPS (443/tcp)"
 else
-    echo "  Firewall   : firewalld ${FIREWALL_STATE} (zone: ${FIREWALL_ZONE:-public}) — SSH, mosh (60000-61000/udp), HTTP, HTTPS"
+    echo "  Firewall   : firewalld ${FIREWALL_STATE} (zone: ${FIREWALL_ZONE:-public}) — SSH (${SSH_PORT_LIST}/tcp), mosh (60000-61000/udp), HTTP, HTTPS"
 fi
 echo "  fail2ban   : $(service_state fail2ban) — SSH brute-force protection"
 echo "  mosh       : Installed — connect with: mosh ${DEV_USER}@<vps-ip>"

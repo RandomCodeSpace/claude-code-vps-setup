@@ -68,7 +68,7 @@ claude
 ### Security & Connectivity
 - **ClamAV** — antivirus daemon + daily scans
 - **rkhunter** — rootkit scanner + weekly scans
-- **Firewall** — ufw (Ubuntu/Debian) or firewalld (AlmaLinux/Rocky); allows SSH 22/tcp, mosh 60000-61000/udp, HTTP 80/tcp, HTTPS 443/tcp for Caddy
+- **Firewall** — ufw (Ubuntu/Debian) or firewalld (AlmaLinux/Rocky); allows SSH (the ports that `sshd` uses, normally 22/tcp), mosh 60000-61000/udp, HTTP 80/tcp, HTTPS 443/tcp for Caddy
 - **fail2ban** — bans IPs after 3 failed SSH attempts
 - **mosh** — mobile shell for flaky/roaming connections (uses your SSH key, no extra auth)
 
@@ -176,11 +176,12 @@ sudo bash reset-vps-setup.sh
 
 Removes everything the setup script installed. Prompts before proceeding. Optionally deletes the `dev` user. Uses the package manifest (`/var/lib/vps-setup/`) to remove installed packages on both apt and dnf/yum systems.
 
-The reset also turns off the firewall (ufw or firewalld). On AlmaLinux/Rocky it keeps the SSH rule, so SSH stays open if you start firewalld again. The EPEL package is removed, but the CRB repository stays enabled.
+The reset also turns off the firewall (ufw or firewalld). On AlmaLinux/Rocky it keeps the SSH rules, so SSH stays open if you start firewalld again. The EPEL package is removed, but the CRB repository stays enabled. The reset never removes a kernel.
 
 ## Requirements
 
-- Ubuntu 22.04/24.04/26.04, Debian 11/12/13, AlmaLinux/Rocky 10
+- Tested: Ubuntu 24.04, Debian 13, AlmaLinux 10, Rocky 10
+- Supported, but not tested: Ubuntu 22.04/26.04, Debian 11/12
 - Root access (script runs as root, creates non-root `dev` user)
 - SSH access to the VPS
 
