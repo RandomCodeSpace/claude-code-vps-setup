@@ -29,6 +29,27 @@ elif ! command -v apt-get >/dev/null 2>&1; then
     exit 1
 fi
 
+export DEBIAN_FRONTEND=noninteractive
+
+list_installed_packages() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        dpkg-query -W -f='${Package}\n'
+    else
+        rpm -qa --qf '%{NAME}\n'
+    fi
+}
+
+# Packages that apt refuses to remove (essential/protected) and what they need.
+# On a minimal image the setup can pull in one of them, for example e2fsprogs.
+list_protected_packages() {
+    [ "$PKG_MANAGER" = "apt" ] || return 0
+    dpkg-query -W -f='${Package} ${Essential}${Protected}${Important}\n' \
+        | awk '$2 ~ /yes/ {print $1}' \
+        | xargs apt-cache depends --installed --recurse --no-recommends --no-suggests \
+            --no-conflicts --no-breaks --no-replaces --no-enhances \
+        | grep '^[a-z0-9]'
+}
+
 pm_remove() {
     if [ "$PKG_MANAGER" = "apt" ]; then
         apt purge -y -- "$@"
@@ -74,7 +95,8 @@ echo "  - GPG agent config"
 echo "  - Cron jobs (ClamAV daily, rkhunter weekly)"
 echo "  - fail2ban jail config"
 echo "  - firewall (ufw or firewalld) disabled"
-echo "  - fd/bat symlinks"
+echo "  - fd/bat/codex/yq/redis-cli symlinks, delta, jdtls"
+echo "  - bun, uv (dev user)"
 echo "  - package repos (Adoptium, GitHub CLI, Caddy, Microsoft)"
 echo "  - Services (ClamAV, fail2ban)"
 
@@ -113,7 +135,8 @@ echo ""
 print_status "Removing Claude Code..."
 rm -f /usr/local/bin/claude
 if [ -d "$DEV_HOME" ]; then
-    rm -rf "$DEV_HOME/.claude"
+    rm -rf "$DEV_HOME/.claude" "$DEV_HOME/.local/share/claude"
+    rm -f "$DEV_HOME/.local/bin/claude"
 fi
 
 # ============================================================
@@ -173,6 +196,22 @@ rm -f /usr/local/bin/gradle 2>/dev/null || true
 print_status "Removing nvm..."
 if [ -d "$DEV_HOME" ]; then
     rm -rf "$DEV_HOME/.nvm" 2>/dev/null || true
+fi
+
+# ============================================================
+# 7b. bun + uv
+# ============================================================
+print_status "Removing bun and uv..."
+if [ -d "$DEV_HOME" ]; then
+    rm -rf "$DEV_HOME/.bun" "$DEV_HOME/.local/share/uv"
+    rm -f "$DEV_HOME"/.local/bin/{uv,uvx,env,env.fish}
+    # Lines that the nvm, bun and uv installers add to the shell startup files
+    for rc in .bashrc .bash_profile .profile; do
+        if [ -f "$DEV_HOME/$rc" ]; then
+            sed -i -e '/NVM_DIR/d' -e '/BUN_INSTALL/d' -e '/^# bun$/d' \
+                -e '/^\. .*\/\.local\/bin\/env"$/d' "$DEV_HOME/$rc"
+        fi
+    done
 fi
 
 # ============================================================
@@ -250,24 +289,31 @@ if [ "$PKG_MANAGER" = "apt" ]; then
     print_status "Disabling UFW..."
     ufw disable 2>/dev/null || true
 else
-    print_status "Disabling firewalld and removing script-added rules..."
-    FIREWALL_ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo public)"
-    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-service=ssh 2>/dev/null || true
-    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-port=60000-61000/udp 2>/dev/null || true
-    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-service=http 2>/dev/null || true
-    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-service=https 2>/dev/null || true
-    firewall-cmd --reload 2>/dev/null || true
+    # Stop firewalld before its rules change, and never remove the SSH rule:
+    # a running (or later restarted) firewalld without it locks the user out.
+    print_status "Disabling firewalld and removing script-added rules (SSH stays allowed)..."
+    systemctl stop firewalld 2>/dev/null || true
+    systemctl disable firewalld 2>/dev/null || true
+    if command -v firewall-offline-cmd >/dev/null 2>&1; then
+        FIREWALL_ZONE="${FIREWALL_ZONE:-$(firewall-offline-cmd --get-default-zone)}"
+        firewall-offline-cmd --zone="$FIREWALL_ZONE" --remove-port=60000-61000/udp || true
+        firewall-offline-cmd --zone="$FIREWALL_ZONE" --remove-service-from-zone=http || true
+        firewall-offline-cmd --zone="$FIREWALL_ZONE" --remove-service-from-zone=https || true
+    fi
 fi
-
-systemctl stop firewalld 2>/dev/null || true
-systemctl disable firewalld 2>/dev/null || true
 
 # ============================================================
 # 16. Symlinks
 # ============================================================
-print_status "Removing symlinks..."
-rm -f /usr/local/bin/fd 2>/dev/null || true
-rm -f /usr/local/bin/bat 2>/dev/null || true
+print_status "Removing tools and symlinks from /usr/local/bin..."
+for link in fd bat codex yq redis-cli; do
+    if [ -L "/usr/local/bin/$link" ]; then
+        rm -f "/usr/local/bin/$link"
+    fi
+done
+rm -f /usr/local/bin/delta /usr/local/bin/jdtls
+rm -rf /opt/jdtls
+rm -f /etc/needrestart/conf.d/99-vps-setup.conf
 
 # ============================================================
 # 17. Repo files
@@ -298,11 +344,11 @@ rm -f /usr/local/bin/dotnet 2>/dev/null || true
 # 18. Services
 # ============================================================
 print_status "Stopping and disabling services..."
-for svc in fail2ban caddy firewalld; do
+for svc in fail2ban caddy; do
     systemctl stop "$svc" 2>/dev/null || true
     systemctl disable "$svc" 2>/dev/null || true
 done
-for svc in clamav-daemon clamd clamav-freshclam; do
+for svc in clamav-daemon clamd@scan clamav-freshclam; do
     systemctl stop "$svc" 2>/dev/null || true
     systemctl disable "$svc" 2>/dev/null || true
 done
@@ -311,10 +357,19 @@ done
 # 19. Installed packages
 # ============================================================
 if [ -f "$MANIFEST" ]; then
-    mapfile -t PACKAGES < "$MANIFEST" 2>/dev/null || true
+    # Never remove a package that was there before the setup. Skip unknown and
+    # protected names too: one of them makes apt refuse the whole list.
+    PRE_EXISTING="/var/lib/vps-setup/pre-existing-packages.list"
+    touch "$PRE_EXISTING"
+    export LC_ALL=C
+    mapfile -t PACKAGES < <(
+        comm -12 <(sort -u "$MANIFEST") <(list_installed_packages | sort -u) \
+            | comm -23 - <({ cat "$PRE_EXISTING"; list_protected_packages; } | sort -u)
+    )
+    unset LC_ALL
     if [ "${#PACKAGES[@]}" -ne 0 ]; then
         print_status "Removing installed packages from manifest..."
-        pm_remove "${PACKAGES[@]}" 2>/dev/null || true
+        pm_remove "${PACKAGES[@]}" || print_error "Package removal failed — see the output above"
     else
         print_warning "Manifest is empty — skipping package removal"
     fi

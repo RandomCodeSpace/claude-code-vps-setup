@@ -89,9 +89,11 @@ All versions are pinned in a single `VERSIONS` block at the top of `secure-vps-s
 - **Optional AI coding assistants** — `aider` + `open-interpreter` (set `INSTALL_AI_AGENT_TOOLS=true`; `open-interpreter` is AGPL-3.0)
 - **.NET 10 LTS** — installed via Microsoft's `dotnet-install.sh` to `/usr/share/dotnet` and symlinked at `/usr/local/bin/dotnet` (works on supported Ubuntu, Debian, AlmaLinux/Rocky systems)
 - **PowerShell** — `pwsh` 7.x via Microsoft package repo
-- **Caddy** — auto-HTTPS reverse proxy / web server (Cloudsmith's stable repo). Edit `/etc/caddy/Caddyfile` + `systemctl reload caddy` to serve a site — Caddy handles Let's Encrypt certs automatically, no certbot needed
+- **Caddy** — auto-HTTPS reverse proxy / web server (Cloudsmith's stable repo on Ubuntu/Debian, EPEL on AlmaLinux/Rocky). Edit `/etc/caddy/Caddyfile` + `systemctl reload caddy` to serve a site — Caddy handles Let's Encrypt certs automatically, no certbot needed
 - **CLI** — ripgrep, fd, bat, jq, tree, htop, shellcheck, make, cmake, sqlite3, redis-tools, postgresql-client, gh, ast-grep, llm
 - **Claude Code productivity** — [rtk](https://github.com/rtk-ai/rtk) (LLM token compressor), fzf (fuzzy finder), yq, git-delta (colored diffs), zoxide (`z` dir jumping), direnv, tldr, entr
+
+Some package repositories do not have all of these tools. AlmaLinux/Rocky 10 have no zoxide, direnv or entr, and Debian 13 has no tldr. The script continues without them and lists them in its summary.
 
 ### Shell customization
 
@@ -173,6 +175,8 @@ sudo bash reset-vps-setup.sh
 ```
 
 Removes everything the setup script installed. Prompts before proceeding. Optionally deletes the `dev` user. Uses the package manifest (`/var/lib/vps-setup/`) to remove installed packages on both apt and dnf/yum systems.
+
+The reset also turns off the firewall (ufw or firewalld). On AlmaLinux/Rocky it keeps the SSH rule, so SSH stays open if you start firewalld again. The EPEL package is removed, but the CRB repository stays enabled.
 
 ## Requirements
 

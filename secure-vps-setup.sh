@@ -44,11 +44,15 @@ print_error()   { echo -e "${RED}[✗]${NC} $1"; }
 # downstream install calls share one robust update path.
 PKG_MANAGER="apt"
 
+# Optional tools that this OS does not offer. The summary lists them.
+SKIPPED_TOOLS=()
+
 pm_update() {
     if [ "$PKG_MANAGER" = "apt" ]; then
         apt-get update -y
     else
-        "$PKG_MANAGER" makecache
+        # -y accepts the metadata signing keys that the repo files name (gpgkey=).
+        "$PKG_MANAGER" -y makecache
     fi
 }
 
@@ -191,6 +195,7 @@ install_system_packages() {
             if [ "$PKG_MANAGER" = "apt" ]; then
                 if [ "$required" -eq 0 ] && ! pm_is_available "$single"; then
                     print_warning "Package '$single' is unavailable in package lists."
+                    SKIPPED_TOOLS+=("$single")
                     continue
                 fi
                 packages+=("$single")
@@ -199,17 +204,18 @@ install_system_packages() {
             else
                 print_warning "Package '$single' is unavailable in package lists."
                 missing_required=1
+                SKIPPED_TOOLS+=("$single")
             fi
         done
     done
 
-    if [ "${#packages[@]}" -eq 0 ]; then
-        return 0
-    fi
-
     if [ "$PKG_MANAGER" != "apt" ] && [ "$missing_required" -ne 0 ] && [ "$required" -eq 1 ]; then
         print_error "One or more required packages were unavailable for $PKG_MANAGER."
         return 1
+    fi
+
+    if [ "${#packages[@]}" -eq 0 ]; then
+        return 0
     fi
 
     pm_install "${packages[@]}"
@@ -308,7 +314,6 @@ RTK_VERSION="v0.36.0"
 
 # .NET + PowerShell (Microsoft repo handles point-level updates)
 DOTNET_LTS_VERSION="10.0"   # Even majors are LTS per Microsoft's policy
-PWSH_NOTE="7.6.x"           # 'powershell' package tracks Microsoft's latest 7.x
 
 # Script supports amd64/x86_64 assets only.
 HOST_ARCH="$(uname -m)"
@@ -405,12 +410,20 @@ echo "  Security + tmux + Claude Code"
 echo "========================================="
 echo ""
 
+# --- Save pre-existing package list (first run only) ---
+MANIFEST_DIR="/var/lib/vps-setup"
+mkdir -p "$MANIFEST_DIR"
+if [ ! -f "$MANIFEST_DIR/pre-existing-packages.list" ]; then
+    list_installed_packages | sort > "$MANIFEST_DIR/pre-existing-packages.list"
+    print_status "Saved pre-existing package list to $MANIFEST_DIR/pre-existing-packages.list"
+fi
+
 # ============================================================
 # Register all third-party repos up front so one index refresh covers
 # them all. Without this, each install section can trigger its own
 # package-manager update (Adoptium, GitHub CLI, Microsoft, Caddy).
 # ============================================================
-print_status "Registering third-party repos (Adoptium, GitHub CLI, Microsoft, Caddy)..."
+print_status "Registering third-party repos (Adoptium, GitHub CLI, Microsoft, Caddy/EPEL)..."
 
 # Prereqs for registering + verifying third-party repos
 if [ "$PKG_MANAGER" = "apt" ]; then
@@ -422,7 +435,9 @@ if [ "$PKG_MANAGER" = "apt" ]; then
         debian-keyring debian-archive-keyring openssh-client
 else
     install_system_packages curl gnupg ca-certificates openssh-clients
-    install_system_packages dnf-plugins-core
+    install_system_packages dnf-plugins-core epel-release
+    # Many EPEL packages need libraries from CRB, which is off by default.
+    crb enable
 fi
 
 # Helper for explicit, fail-fast downloads used by multiple installers.
@@ -430,7 +445,7 @@ download_file() {
     local url=$1
     local target=$2
 
-    curl -fsSL "$url" -o "$target"
+    curl -fsSL --retry 3 --retry-all-errors "$url" -o "$target"
 }
 
 is_system_package_available() {
@@ -483,7 +498,7 @@ install_delta_binary() {
     tmp_dir=$(mktemp -d)
 
     print_status "Installing delta ${version} from release binary..."
-    if ! curl -fsL "$delta_url" -o "$tmp_dir/delta.tar.gz"; then
+    if ! download_file "$delta_url" "$tmp_dir/delta.tar.gz"; then
         print_warning "Could not download delta ${version} archive — please set DELTA_VERSION to a valid release and rerun"
         rm -rf "$tmp_dir"
         return 1
@@ -556,19 +571,16 @@ else
     download_file "https://packages.microsoft.com/config/rhel/${MSFT_REPO_VER}/packages-microsoft-prod.rpm" \
         /tmp/packages-microsoft-prod.rpm
     install_system_packages /tmp/packages-microsoft-prod.rpm
-    sed -i 's/^repo_gpgcheck=1/repo_gpgcheck=0/' /etc/yum.repos.d/*microsoft*.repo /etc/yum.repos.d/*prod*.repo 2>/dev/null || true
 fi
 rm -f /tmp/packages-microsoft-prod.deb /tmp/packages-microsoft-prod.rpm
 
-# Caddy (Cloudsmith stable) — provides caddy
+# Caddy — from Cloudsmith stable on apt. The Cloudsmith RPM repo has no
+# packages for EL, so AlmaLinux/Rocky use the caddy package from EPEL.
 if [ "$PKG_MANAGER" = "apt" ]; then
     curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
         | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
     curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
         > /etc/apt/sources.list.d/caddy-stable.list
-else
-    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/setup.rpm.sh | bash
-    sed -i 's/^repo_gpgcheck=1/repo_gpgcheck=0/' /etc/yum.repos.d/caddy-stable*.repo 2>/dev/null || true
 fi
 
 # One update for all repos
@@ -577,14 +589,6 @@ package_update_retry
 if [ "$RUN_UPGRADE" = "true" ]; then
     print_status "Running package upgrade (RUN_UPGRADE=true)..."
     pm_upgrade
-fi
-
-# --- Save pre-existing package list (first run only) ---
-MANIFEST_DIR="/var/lib/vps-setup"
-mkdir -p "$MANIFEST_DIR"
-if [ ! -f "$MANIFEST_DIR/pre-existing-packages.list" ]; then
-    list_installed_packages | sort > "$MANIFEST_DIR/pre-existing-packages.list"
-    print_status "Saved pre-existing package list to $MANIFEST_DIR/pre-existing-packages.list"
 fi
 
 # ============================================================
@@ -681,29 +685,26 @@ print_status "User '$DEV_USER' created — no sudo, SSH keys copied, workspace r
 # 1. ClamAV - Antivirus
 # ============================================================
 print_status "Installing ClamAV..."
-if [ "$PKG_MANAGER" != "apt" ] && ! pm_is_available clamav; then
-    install_system_packages epel-release
-    package_update_retry
-fi
 install_system_packages clamav clamav-daemon clamav-freshclam
 
-# Stop freshclam temporarily to update definitions manually
-if systemctl list-unit-files --type=service | grep -q '^clamav-freshclam.service'; then
-    systemctl stop clamav-freshclam 2>/dev/null || true
+CLAMD_SERVICE="clamav-daemon"
+if [ "$PKG_MANAGER" != "apt" ]; then
+    # EPEL has a template unit that reads /etc/clamd.d/<instance>.conf, and
+    # clamd does not start until that file sets a socket.
+    CLAMD_SERVICE="clamd@scan"
+    if ! grep -qE '^(LocalSocket|TCPSocket) ' /etc/clamd.d/scan.conf; then
+        echo "LocalSocket /run/clamd.scan/clamd.sock" >> /etc/clamd.d/scan.conf
+    fi
 fi
+
+# Stop freshclam temporarily to update definitions manually
+systemctl stop clamav-freshclam 2>/dev/null || true
 print_status "Updating ClamAV virus definitions (this may take a minute)..."
 freshclam || print_warning "freshclam update had warnings — this is usually fine on first run"
-if systemctl list-unit-files --type=service | grep -q '^clamav-freshclam.service'; then
-    systemctl enable clamav-freshclam
-    systemctl start clamav-freshclam
-fi
-if systemctl list-unit-files --type=service | grep -q '^clamav-daemon.service'; then
-    systemctl enable clamav-daemon
-    systemctl start clamav-daemon
-elif systemctl list-unit-files --type=service | grep -q '^clamd.service'; then
-    systemctl enable clamd
-    systemctl start clamd
-fi
+for svc in clamav-freshclam "$CLAMD_SERVICE"; do
+    systemctl enable "$svc"
+    systemctl restart "$svc" || print_warning "$svc did not start — see: journalctl -u $svc"
+done
 
 # Create daily scan cron job
 mkdir -p /etc/cron.daily
@@ -796,19 +797,25 @@ if [ "$PKG_MANAGER" = "apt" ]; then
 else
     print_status "Configuring firewalld firewall..."
     install_system_packages firewalld
-    FIREWALL_ZONE="${FIREWALL_ZONE:-$(firewall-cmd --get-default-zone 2>/dev/null || echo public)}"
-    systemctl enable firewalld
-    systemctl start firewalld
 
-    if firewall-cmd --state >/dev/null 2>&1; then
-        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-service=ssh
-        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-port=60000-61000/udp
-        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-service=http
-        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-service=https
-        firewall-cmd --reload
+    # firewall-cmd needs a running daemon. When firewalld is stopped, write the
+    # rules offline first, so that SSH is open from the moment it starts.
+    FIREWALL_CMD=(firewall-cmd --permanent)
+    if ! firewall-cmd --state >/dev/null 2>&1; then
+        FIREWALL_CMD=(firewall-offline-cmd)
+    fi
+    FIREWALL_ZONE="${FIREWALL_ZONE:-$(firewall-offline-cmd --get-default-zone)}"
+    "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-service=ssh
+    "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-port=60000-61000/udp
+    "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-service=http
+    "${FIREWALL_CMD[@]}" --zone="$FIREWALL_ZONE" --add-service=https
+
+    systemctl enable firewalld
+    systemctl start firewalld || true
+    if firewall-cmd --reload; then
         print_status "firewalld enabled for zone '$FIREWALL_ZONE' with SSH, mosh (60000-61000/udp), HTTP, HTTPS"
     else
-        print_warning "firewalld is not running; skipping live firewall rule application"
+        print_warning "firewalld is NOT running. The rules are saved and apply when it starts."
     fi
     print_warning "If you need other ports, run: sudo firewall-cmd --permanent --zone=$FIREWALL_ZONE --add-port <port>/tcp && sudo firewall-cmd --reload"
 fi
@@ -1255,8 +1262,6 @@ DEV_APT_PKGS=(
     direnv
     tldr
     entr
-    software-properties-common
-    apt-transport-https
     ca-certificates
 )
 
@@ -1270,17 +1275,13 @@ done
 
 install_system_packages --optional "${DEV_APT_PKGS[@]}"
 
-# Symlink fd and bat (Debian/Ubuntu package names differ)
-if command -v fdfind >/dev/null 2>&1; then
-    ln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
-elif command -v fd >/dev/null 2>&1; then
-    ln -sf /usr/bin/fd /usr/local/bin/fd 2>/dev/null || true
+# Debian/Ubuntu name these binaries fdfind and batcat. On other systems the
+# package already gives /usr/bin/fd and /usr/bin/bat.
+if [ -x /usr/bin/fdfind ]; then
+    ln -sf /usr/bin/fdfind /usr/local/bin/fd
 fi
-
-if command -v batcat >/dev/null 2>&1; then
-    ln -sf /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true
-elif command -v bat >/dev/null 2>&1; then
-    ln -sf /usr/bin/bat /usr/local/bin/bat 2>/dev/null || true
+if [ -x /usr/bin/batcat ]; then
+    ln -sf /usr/bin/batcat /usr/local/bin/bat
 fi
 
 # ── Go (pinned tarball from go.dev) ─────────────────────
@@ -1311,7 +1312,7 @@ su - "$DEV_USER" -c "export PATH=/usr/local/go/bin:\$HOME/go/bin:\$PATH && expor
     go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
 
 install_go_cli_tool yq github.com/mikefarah/yq/v4
-install_delta_binary
+install_delta_binary || SKIPPED_TOOLS+=("delta")
 
 print_status "Go ${GO_VERSION} + gopls, delve, golangci-lint, air, goimports, govulncheck installed"
 
@@ -1322,7 +1323,7 @@ install_system_packages "$TEMURIN_PKG"
 
 # Install Maven (package manager handles versioning) and pinned Gradle
 install_system_packages maven
-curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip
+download_file "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" /tmp/gradle.zip
 # Clean up old Gradle versions before extracting new
 find /opt -maxdepth 1 -name 'gradle-*' -type d \
     -not -name "gradle-${GRADLE_VERSION}" -exec rm -rf {} + 2>/dev/null || true
@@ -1337,9 +1338,9 @@ JDTLS_URL_BASE="https://download.eclipse.org/jdtls/milestones/${JDTLS_VERSION}"
 # The milestone version dir contains a latest.txt pointing at the exact
 # tarball filename (which includes a build timestamp). We pin the version
 # but follow latest.txt within that version dir for the file to download.
-JDTLS_FILENAME=$(curl -fsSL "${JDTLS_URL_BASE}/latest.txt" 2>/dev/null)
+JDTLS_FILENAME=$(curl -fsSL "${JDTLS_URL_BASE}/latest.txt" 2>/dev/null || true)
 if [ -n "$JDTLS_FILENAME" ]; then
-    curl -fsSL "${JDTLS_URL_BASE}/${JDTLS_FILENAME}" -o /tmp/jdtls.tar.gz
+    download_file "${JDTLS_URL_BASE}/${JDTLS_FILENAME}" /tmp/jdtls.tar.gz
     rm -rf "$JDTLS_INSTALL_DIR"
     mkdir -p "$JDTLS_INSTALL_DIR"
     tar -xzf /tmp/jdtls.tar.gz -C "$JDTLS_INSTALL_DIR"
@@ -1352,6 +1353,7 @@ JDTLS_LAUNCHER
     print_status "jdtls ${JDTLS_VERSION} installed to ${JDTLS_INSTALL_DIR}"
 else
     print_warning "Could not fetch jdtls ${JDTLS_VERSION}/latest.txt — skipping"
+    SKIPPED_TOOLS+=("jdtls")
 fi
 
 JAVA_HOME_PATH="/usr/lib/jvm/${TEMURIN_PKG}-${JAVA_HOME_ARCH}"
@@ -1498,7 +1500,7 @@ print_status "Python ${PYTHON_VERSION} + ruff ${RUFF_VERSION}, mypy ${MYPY_VERSI
 # ── Miniconda (system-wide at /opt/miniconda3, pinned installer) ──
 print_status "Installing Miniconda ${MINICONDA_VERSION} (system-wide)..."
 MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-${MINICONDA_VERSION}-${MINICONDA_ASSET_ARCH}.sh"
-curl -fsSL "$MINICONDA_URL" -o /tmp/miniconda.sh
+download_file "$MINICONDA_URL" /tmp/miniconda.sh
 # -b batch, -u update (replaces existing install at the prefix)
 bash /tmp/miniconda.sh -b -u -p /opt/miniconda3
 rm /tmp/miniconda.sh
@@ -1534,19 +1536,17 @@ fi
 
 # ── rtk (Rust Token Killer) — CLI output compressor ─────
 print_status "Installing rtk ${RTK_VERSION}..."
-RTK_PKG_EXT="deb"
-RTK_PKG_ARCH="$RTK_DEB_ARCH"
+RTK_PKG_FILE="rtk_${RTK_VERSION#v}-1_${RTK_DEB_ARCH}.deb"
 if [ "$PKG_MANAGER" != "apt" ]; then
-    RTK_PKG_EXT="rpm"
-    RTK_PKG_ARCH="x86_64"
+    RTK_PKG_FILE="rtk-${RTK_VERSION#v}-1.x86_64.rpm"
 fi
-RTK_PKG_FILE="rtk_${RTK_VERSION#v}-1_${RTK_PKG_ARCH}.${RTK_PKG_EXT}"
 RTK_PKG_PATH="/tmp/${RTK_PKG_FILE}"
 if download_file "https://github.com/rtk-ai/rtk/releases/download/${RTK_VERSION}/${RTK_PKG_FILE}" "$RTK_PKG_PATH"; then
     if pm_install "$RTK_PKG_PATH"; then
         print_status "rtk ${RTK_VERSION} installed"
     else
         print_warning "rtk ${RTK_VERSION} package is incompatible with this OS; skipping"
+        SKIPPED_TOOLS+=("rtk")
         if [ "$PKG_MANAGER" = "apt" ]; then
             apt --fix-broken install -y >/dev/null 2>&1 || true
         fi
@@ -1554,6 +1554,7 @@ if download_file "https://github.com/rtk-ai/rtk/releases/download/${RTK_VERSION}
     rm -f "$RTK_PKG_PATH"
 else
     print_warning "Could not download rtk_${RTK_VERSION#v} for ${PKG_MANAGER}; skipping"
+    SKIPPED_TOOLS+=("rtk")
 fi
 
 # ── GitHub CLI (gh) — always add repo + install/upgrade ──
@@ -1576,6 +1577,7 @@ if is_system_package_available powershell; then
     install_system_packages powershell
 else
     print_warning "PowerShell package is unavailable for this OS release; skipping"
+    SKIPPED_TOOLS+=("powershell")
 fi
 
 # .NET SDK via dotnet-install.sh — installs to /usr/share/dotnet, then
@@ -1588,10 +1590,10 @@ chmod +x /tmp/dotnet-install.sh
 rm -f /tmp/dotnet-install.sh
 ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
 
-print_status ".NET $(/usr/local/bin/dotnet --version 2>/dev/null || echo "${DOTNET_LTS_VERSION}.x") + PowerShell $(pwsh --version 2>/dev/null | head -1 || echo "${PWSH_NOTE}") installed"
+print_status ".NET $(/usr/local/bin/dotnet --version 2>/dev/null || echo "${DOTNET_LTS_VERSION}.x") + PowerShell $(pwsh --version 2>/dev/null || echo "(not available)") installed"
 
 # ── Caddy (auto-HTTPS reverse proxy / web server) ───────
-# Installed from Cloudsmith's official Caddy stable repository. Caddy
+# Installed from Cloudsmith's Caddy stable repository (apt) or EPEL (dnf). Caddy
 # handles Let's Encrypt / ZeroSSL certs automatically on first request
 # to a configured domain (no certbot needed). Config: /etc/caddy/Caddyfile.
 # Default install serves a welcome page on :80 until the Caddyfile is
@@ -1684,12 +1686,14 @@ ALIASES_EOF
 
 # --- Productivity START ---
 # fzf — Ctrl-R history search, Ctrl-T file picker, Alt-C dir picker
-if [ -f /usr/share/doc/fzf/examples/key-bindings.bash ]; then
-    . /usr/share/doc/fzf/examples/key-bindings.bash
-fi
-if [ -f /usr/share/bash-completion/completions/fzf ]; then
-    . /usr/share/bash-completion/completions/fzf
-fi
+# (paths: Debian/Ubuntu, then AlmaLinux/Rocky)
+for _fzf_file in /usr/share/doc/fzf/examples/key-bindings.bash \
+    /usr/share/fzf/shell/key-bindings.bash \
+    /usr/share/bash-completion/completions/fzf \
+    /etc/bash_completion.d/fzf; do
+    [ -f "$_fzf_file" ] && . "$_fzf_file"
+done
+unset _fzf_file
 
 # zoxide — `z <fragment>` jumps to frequently-used dirs
 command -v zoxide >/dev/null 2>&1 && eval "$(zoxide init bash)"
@@ -1742,10 +1746,12 @@ chown -R $DEV_USER:$DEV_USER /home/$DEV_USER
 print_status "All dev toolchains installed + shell customization applied to root + $DEV_USER"
 
 # --- Write package manifest ---
-CURRENT_PKGS=$(mktemp)
-list_installed_packages | sort > "$CURRENT_PKGS"
-comm -13 "$MANIFEST_DIR/pre-existing-packages.list" "$CURRENT_PKGS" > "$MANIFEST_DIR/installed-packages.manifest"
-rm -f "$CURRENT_PKGS"
+# Sort both lists here with one fixed locale: with a different order, comm
+# reports packages that were there before the setup, and the reset removes them.
+LC_ALL=C comm -13 \
+    <(LC_ALL=C sort -u "$MANIFEST_DIR/pre-existing-packages.list") \
+    <(list_installed_packages | LC_ALL=C sort -u) \
+    > "$MANIFEST_DIR/installed-packages.manifest"
 
 # Save metadata
 cat > "$MANIFEST_DIR/manifest-meta.txt" << METAMANIFEST
@@ -1788,6 +1794,7 @@ PRECOMMIT_VERSION=${PRECOMMIT_VERSION}
 MINICONDA_VERSION=${MINICONDA_VERSION}
 RTK_VERSION=${RTK_VERSION}
 DOTNET_LTS_VERSION=${DOTNET_LTS_VERSION}
+FIREWALL_ZONE=${FIREWALL_ZONE:-}
 METAMANIFEST
 print_status "Package manifest written to $MANIFEST_DIR/"
 
@@ -1805,6 +1812,17 @@ print_status "Claude Code installed for '$DEV_USER'"
 # ============================================================
 # Summary
 # ============================================================
+service_state() {
+    if systemctl is-active --quiet "$1"; then echo "Active"; else echo "NOT RUNNING"; fi
+}
+if [ "$PKG_MANAGER" != "apt" ]; then
+    FIREWALL_STATE="$(service_state firewalld)"
+elif [[ "$(ufw status)" == *"Status: active"* ]]; then
+    FIREWALL_STATE="Active"
+else
+    FIREWALL_STATE="NOT RUNNING"
+fi
+
 echo ""
 echo "========================================="
 echo "  Setup Complete!"
@@ -1812,14 +1830,14 @@ echo "========================================="
 echo ""
 echo "  SECURITY"
 echo "  ─────────────────────────────────────────"
-echo "  ClamAV     : Active — daily scans at midnight"
+echo "  ClamAV     : $(service_state "$CLAMD_SERVICE") — daily scans at midnight"
 echo "  rkhunter   : Active — weekly scans"
 if [ "$PKG_MANAGER" = "apt" ]; then
-    echo "  Firewall   : UFW active — SSH (22/tcp), mosh (60000-61000/udp), HTTP (80/tcp), HTTPS (443/tcp)"
+    echo "  Firewall   : UFW ${FIREWALL_STATE} — SSH (22/tcp), mosh (60000-61000/udp), HTTP (80/tcp), HTTPS (443/tcp)"
 else
-    echo "  Firewall   : firewalld active (zone: ${FIREWALL_ZONE:-public}) — SSH, mosh (60000-61000/udp), HTTP, HTTPS"
+    echo "  Firewall   : firewalld ${FIREWALL_STATE} (zone: ${FIREWALL_ZONE:-public}) — SSH, mosh (60000-61000/udp), HTTP, HTTPS"
 fi
-echo "  fail2ban   : Active — SSH brute-force protection"
+echo "  fail2ban   : $(service_state fail2ban) — SSH brute-force protection"
 echo "  mosh       : Installed — connect with: mosh ${DEV_USER}@<vps-ip>"
 echo ""
 echo "  USER: dev"
@@ -1844,6 +1862,9 @@ echo "  .NET LTS   : ${DOTNET_LTS_VERSION}  (via dotnet-install.sh, /usr/share/d
 echo "  PowerShell : pwsh (tracks Microsoft repo, latest 7.x)"
 echo "  Caddy      : $(caddy version 2>/dev/null | awk '{print $1}' || echo installed) — auto-HTTPS, edit /etc/caddy/Caddyfile"
 echo "  Extras     : ripgrep, fd, bat, jq, htop, shellcheck, rtk ${RTK_VERSION}"
+if [ "${#SKIPPED_TOOLS[@]}" -ne 0 ]; then
+    print_warning "Not available on this OS, NOT installed: ${SKIPPED_TOOLS[*]}"
+fi
 echo "  DEV TOOLS"
 echo "  ─────────────────────────────────────────"
 echo "  tmux         : Mobile-optimized"
