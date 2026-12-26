@@ -19,6 +19,32 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+PKG_MANAGER="apt"
+if command -v dnf >/dev/null 2>&1; then
+    PKG_MANAGER="dnf"
+elif command -v yum >/dev/null 2>&1; then
+    PKG_MANAGER="yum"
+elif ! command -v apt-get >/dev/null 2>&1; then
+    print_error "No supported package manager found (apt/dnf/yum)."
+    exit 1
+fi
+
+pm_remove() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        apt purge -y -- "$@"
+    else
+        "$PKG_MANAGER" remove -y -- "$@"
+    fi
+}
+
+pm_autoremove() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        apt autoremove -y
+    else
+        "$PKG_MANAGER" autoremove -y
+    fi
+}
+
 DEV_USER="dev"
 DEV_HOME="/home/$DEV_USER"
 MANIFEST="/var/lib/vps-setup/installed-packages.manifest"
@@ -47,16 +73,16 @@ echo "  - SSH keys and config (dev + root)"
 echo "  - GPG agent config"
 echo "  - Cron jobs (ClamAV daily, rkhunter weekly)"
 echo "  - fail2ban jail config"
-echo "  - ufw firewall (disabled)"
+echo "  - firewall (ufw or firewalld) disabled"
 echo "  - fd/bat symlinks"
-echo "  - Apt repos (Adoptium, GitHub CLI)"
+echo "  - package repos (Adoptium, GitHub CLI, Caddy, Microsoft)"
 echo "  - Services (ClamAV, fail2ban)"
 
 if [ -f "$MANIFEST" ]; then
     PKG_COUNT=$(wc -l < "$MANIFEST" 2>/dev/null || echo 0)
-    echo "  - Apt packages from manifest ($PKG_COUNT packages)"
+    echo "  - Installed packages from manifest ($PKG_COUNT packages)"
 else
-    echo "  - Apt packages: (no manifest found, will skip)"
+    echo "  - Installed packages: (no manifest found, will skip)"
 fi
 
 echo "  - Setup manifest (/var/lib/vps-setup)"
@@ -214,13 +240,27 @@ rm -f /etc/logrotate.d/vps-security 2>/dev/null || true
 # ============================================================
 print_status "Removing fail2ban jail config..."
 rm -f /etc/fail2ban/jail.local 2>/dev/null || true
-systemctl restart fail2ban 2>/dev/null || true
+systemctl stop fail2ban 2>/dev/null || true
+systemctl disable fail2ban 2>/dev/null || true
 
 # ============================================================
-# 15. ufw
+# 15. Firewall
 # ============================================================
-print_status "Disabling ufw..."
-ufw disable 2>/dev/null || true
+if [ "$PKG_MANAGER" = "apt" ]; then
+    print_status "Disabling UFW..."
+    ufw disable 2>/dev/null || true
+else
+    print_status "Disabling firewalld and removing script-added rules..."
+    FIREWALL_ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo public)"
+    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-service=ssh 2>/dev/null || true
+    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-port=60000-61000/udp 2>/dev/null || true
+    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-service=http 2>/dev/null || true
+    firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-service=https 2>/dev/null || true
+    firewall-cmd --reload 2>/dev/null || true
+fi
+
+systemctl stop firewalld 2>/dev/null || true
+systemctl disable firewalld 2>/dev/null || true
 
 # ============================================================
 # 16. Symlinks
@@ -230,17 +270,27 @@ rm -f /usr/local/bin/fd 2>/dev/null || true
 rm -f /usr/local/bin/bat 2>/dev/null || true
 
 # ============================================================
-# 17. Apt repos
+# 17. Repo files
 # ============================================================
-print_status "Removing apt repos and keys..."
-rm -f /etc/apt/sources.list.d/adoptium.list 2>/dev/null || true
-rm -f /etc/apt/sources.list.d/github-cli.list 2>/dev/null || true
-rm -f /etc/apt/sources.list.d/caddy-stable.list 2>/dev/null || true
-rm -f /etc/apt/sources.list.d/microsoft-prod.list 2>/dev/null || true
-rm -f /etc/apt/keyrings/adoptium.gpg 2>/dev/null || true
-rm -f /usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null || true
-rm -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null || true
-# .NET installed via dotnet-install.sh (not apt), remove its dir + symlink
+if [ "$PKG_MANAGER" = "apt" ]; then
+    print_status "Removing apt repos and keys..."
+    rm -f /etc/apt/sources.list.d/adoptium.list 2>/dev/null || true
+    rm -f /etc/apt/sources.list.d/github-cli.list 2>/dev/null || true
+    rm -f /etc/apt/sources.list.d/caddy-stable.list 2>/dev/null || true
+    rm -f /etc/apt/sources.list.d/microsoft-prod.list 2>/dev/null || true
+    rm -f /etc/apt/keyrings/adoptium.gpg 2>/dev/null || true
+    rm -f /usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null || true
+    rm -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null || true
+else
+    print_status "Removing dnf/yum repo files..."
+    rm -f /etc/yum.repos.d/adoptium.repo 2>/dev/null || true
+    rm -f /etc/yum.repos.d/gh-cli.repo 2>/dev/null || true
+    rm -f /etc/yum.repos.d/caddy-stable.repo 2>/dev/null || true
+    rm -f /etc/yum.repos.d/microsoft-prod*.repo 2>/dev/null || true
+    rm -f /etc/pki/rpm-gpg/GPG-KEY-microsoft 2>/dev/null || true
+fi
+
+# .NET installed via dotnet-install.sh (not package repo), remove its dir + symlink
 rm -rf /usr/share/dotnet 2>/dev/null || true
 rm -f /usr/local/bin/dotnet 2>/dev/null || true
 
@@ -248,22 +298,28 @@ rm -f /usr/local/bin/dotnet 2>/dev/null || true
 # 18. Services
 # ============================================================
 print_status "Stopping and disabling services..."
-systemctl stop clamav-daemon clamav-freshclam fail2ban caddy 2>/dev/null || true
-systemctl disable clamav-daemon clamav-freshclam fail2ban caddy 2>/dev/null || true
+for svc in fail2ban caddy firewalld; do
+    systemctl stop "$svc" 2>/dev/null || true
+    systemctl disable "$svc" 2>/dev/null || true
+done
+for svc in clamav-daemon clamd clamav-freshclam; do
+    systemctl stop "$svc" 2>/dev/null || true
+    systemctl disable "$svc" 2>/dev/null || true
+done
 
 # ============================================================
-# 19. Apt packages
+# 19. Installed packages
 # ============================================================
 if [ -f "$MANIFEST" ]; then
     mapfile -t PACKAGES < "$MANIFEST" 2>/dev/null || true
     if [ "${#PACKAGES[@]}" -ne 0 ]; then
-        print_status "Purging apt packages from manifest..."
-        apt purge -y -- "${PACKAGES[@]}" 2>/dev/null || true
+        print_status "Removing installed packages from manifest..."
+        pm_remove "${PACKAGES[@]}" 2>/dev/null || true
     else
-        print_warning "Manifest is empty — skipping apt purge"
+        print_warning "Manifest is empty — skipping package removal"
     fi
 else
-    print_warning "No manifest at $MANIFEST — skipping apt purge"
+    print_warning "No manifest at $MANIFEST — skipping package removal"
 fi
 
 # ============================================================
@@ -284,10 +340,10 @@ print_status "Removing setup manifest..."
 rm -rf /var/lib/vps-setup 2>/dev/null || true
 
 # ============================================================
-# 22. apt autoremove
+# 22. Package manager autoremove
 # ============================================================
-print_status "Running apt autoremove..."
-apt autoremove -y 2>/dev/null || true
+print_status "Running package manager autoremove..."
+pm_autoremove 2>/dev/null || true
 
 echo ""
 print_status "Reset complete."

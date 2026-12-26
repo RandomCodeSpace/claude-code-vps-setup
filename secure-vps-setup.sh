@@ -2,22 +2,23 @@
 # ============================================================
 # Secure VPS Setup Script for Claude Code
 # Installs & configures:
-#   Security  : ClamAV, rkhunter, ufw, fail2ban
+#   Security  : ClamAV, rkhunter, firewall, fail2ban
 
 #   Terminal  : tmux (mobile-optimized for Termius)
 #   Languages : Go, Java 25, Node.js/TypeScript, Python 3.11, Miniconda
 #   LSP       : gopls, jdtls, pyright, typescript-language-server
 #   Tools     : ripgrep, fd, bat, jq, shellcheck
 #   Dev Tool  : Claude Code (native installer)
-# Tested on: Ubuntu 22.04 / 24.04 / 26.04, Debian 11 / 12
+# Tested on: Ubuntu 22.04 / 24.04 / 26.04, Debian 11 / 12 / 13, AlmaLinux/Rocky 10
 # ============================================================
 
 set -euo pipefail
 
 # ── Unattended execution ─────────────────────────────────
-# Keep apt and dpkg fully non-interactive. DEBIAN_FRONTEND alone isn't
-# enough on newer Debian/Ubuntu releases — needrestart prompts
-# "Which services to restart?". Configure it to auto-restart everything.
+# Keep apt + dpkg fully non-interactive on Debian-family systems.
+# DEBIAN_FRONTEND alone isn't enough on newer Debian/Ubuntu releases —
+# needrestart prompts "Which services to restart?".
+# Configure it to auto-restart everything.
 export DEBIAN_FRONTEND=noninteractive
 export DEBIAN_PRIORITY=critical
 if [ -d /etc/needrestart ]; then
@@ -37,29 +38,189 @@ print_status()  { echo -e "${GREEN}[✓]${NC} $1"; }
 print_warning() { echo -e "${YELLOW}[!]${NC} $1"; }
 print_error()   { echo -e "${RED}[✗]${NC} $1"; }
 
-# ── Apt wrappers ─────────────────────────────────────────
-# `apt update` can race against Debian/Ubuntu mirror syncs and fail with
-# "File has unexpected size (X != Y). Mirror sync in progress?".
-# Retry with exponential backoff; clear the partial lists between
-# attempts so the next try starts clean. Bail out loudly if it keeps
-# failing — that's a real network issue, not a transient mirror race.
-apt_update_retry() {
+# ── Package-manager abstraction (Debian apt / RHEL dnf/yum) ─────────────
+# Debian apt can sometimes fail temporary mirror syncs during index updates;
+# dnf/yum can also fail transiently. Retry with backoff here so all
+# downstream install calls share one robust update path.
+PKG_MANAGER="apt"
+
+pm_update() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        apt-get update -y
+    else
+        "$PKG_MANAGER" makecache
+    fi
+}
+
+package_update_retry() {
     local attempt=1
     local max=4
     while true; do
-        if apt-get update -y; then
+        if pm_update; then
             return 0
         fi
         if [ "$attempt" -ge "$max" ]; then
-            print_error "apt update failed after $max attempts"
+            print_error "Package index update failed after $max attempts"
             return 1
         fi
+
         local wait=$((attempt * 15))
-        print_warning "apt update attempt $attempt/$max failed — retrying in ${wait}s (probably a mirror sync)"
-        rm -rf /var/lib/apt/lists/partial/* 2>/dev/null || true
+        print_warning "Package index attempt $attempt/$max failed — retrying in ${wait}s"
+        if [ "$PKG_MANAGER" = "apt" ]; then
+            rm -rf /var/lib/apt/lists/partial/* 2>/dev/null || true
+        else
+            "$PKG_MANAGER" clean all >/dev/null 2>&1 || true
+        fi
         sleep "$wait"
         attempt=$((attempt + 1))
     done
+}
+
+pm_upgrade() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        apt upgrade -y
+    else
+        "$PKG_MANAGER" upgrade -y
+    fi
+}
+
+pm_install() {
+    local package_count=$#
+    if [ "$package_count" -eq 0 ]; then
+        return 0
+    fi
+
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        DEBIAN_FRONTEND=noninteractive apt install -y -- "$@"
+    else
+        "$PKG_MANAGER" install -y -- "$@"
+    fi
+}
+
+pm_remove() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        apt purge -y -- "$@"
+    else
+        "$PKG_MANAGER" remove -y -- "$@"
+    fi
+}
+
+pm_is_available() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        local policy
+        policy="$(apt-cache policy "$1" 2>/dev/null || true)"
+        [[ "$policy" =~ Candidate:[[:space:]]*([^[:space:]]+) ]] && [ "${BASH_REMATCH[1]}" != "(none)" ]
+    else
+        "$PKG_MANAGER" list --available "$1" >/dev/null 2>&1 || \
+            "$PKG_MANAGER" list --installed "$1" >/dev/null 2>&1
+    fi
+}
+
+map_package_name() {
+    local name=$1
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        printf '%s' "$name"
+        return
+    fi
+
+    # Return RPM-equivalent package name(s), or empty when not relevant on RHEL.
+    case "$name" in
+        build-essential) printf 'make gcc gcc-c++' ;;
+        pkg-config) printf 'pkgconf-pkg-config' ;;
+        libssl-dev) printf 'openssl-devel' ;;
+        libffi-dev) printf 'libffi-devel' ;;
+        libbz2-dev) printf 'bzip2-devel' ;;
+        libreadline-dev) printf 'readline-devel' ;;
+        libsqlite3-dev) printf 'sqlite-devel' ;;
+        gnupg) printf 'gnupg2' ;;
+        libncursesw5-dev) printf 'ncurses-devel' ;;
+        tk-dev) printf 'tk-devel' ;;
+        xz-utils) printf 'xz' ;;
+        libxml2-dev) printf 'libxml2-devel' ;;
+        libxmlsec1-dev) printf 'xmlsec1-devel' ;;
+        liblzma-dev) printf 'xz-devel' ;;
+        zlib1g-dev|zlib-devel) printf 'zlib-ng-compat-devel' ;;
+        python3-venv) printf 'python3-virtualenv' ;;
+        python3-dev) printf 'python3-devel' ;;
+        redis-tools) printf 'valkey' ;;
+        postgresql-client) printf 'postgresql' ;;
+        locales) printf 'glibc-langpack-en' ;;
+        openssh-client) printf 'openssh-clients' ;;
+        sqlite3) printf 'sqlite' ;;
+        clamav-daemon) printf 'clamd' ;;
+        clamav-freshclam) printf 'clamav-freshclam' ;;
+        software-properties-common|apt-transport-https|debian-keyring|debian-archive-keyring|ufw) printf '' ;;
+        *) printf '%s' "$name" ;;
+    esac
+}
+
+install_system_packages() {
+    local required=1
+    if [ "${1:-}" = "--optional" ]; then
+        required=0
+        shift
+    fi
+
+    local packages=()
+    local missing_required=0
+
+    for package in "$@"; do
+        if [ -z "$package" ]; then
+            continue
+        fi
+
+        if [ "$PKG_MANAGER" != "apt" ] && [ -f "$package" ]; then
+            packages+=("$package")
+            continue
+        fi
+
+        local mapped
+        mapped="$(map_package_name "$package")"
+
+        if [ -z "$mapped" ]; then
+            if [ "$required" -eq 1 ]; then
+                print_error "No RPM equivalent for package '$package'."
+                return 1
+            fi
+
+            print_warning "Skipping '$package' (not applicable on $PKG_MANAGER)."
+            continue
+        fi
+
+        for single in $mapped; do
+            if [ "$PKG_MANAGER" = "apt" ]; then
+                if [ "$required" -eq 0 ] && ! pm_is_available "$single"; then
+                    print_warning "Package '$single' is unavailable in package lists."
+                    continue
+                fi
+                packages+=("$single")
+            elif pm_is_available "$single"; then
+                packages+=("$single")
+            else
+                print_warning "Package '$single' is unavailable in package lists."
+                missing_required=1
+            fi
+        done
+    done
+
+    if [ "${#packages[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    if [ "$PKG_MANAGER" != "apt" ] && [ "$missing_required" -ne 0 ] && [ "$required" -eq 1 ]; then
+        print_error "One or more required packages were unavailable for $PKG_MANAGER."
+        return 1
+    fi
+
+    pm_install "${packages[@]}"
+}
+
+list_installed_packages() {
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        dpkg-query -W -f='${Package}\n'
+    else
+        rpm -qa --qf '%{NAME}\n'
+    fi
 }
 
 # ============================================================
@@ -68,7 +229,7 @@ apt_update_retry() {
 # only source of truth for what's on the machine is this block.
 # ============================================================
 
-# Upgrade behavior: set RUN_UPGRADE=true to run `apt upgrade -y`.
+# Upgrade behavior: set RUN_UPGRADE=true to run package-manager upgrade.
 # Keeping this false reduces runtime during repeated provisioning/re-runs.
 RUN_UPGRADE="${RUN_UPGRADE:-false}"
 
@@ -78,6 +239,7 @@ INSTALL_AI_AGENT_TOOLS="${INSTALL_AI_AGENT_TOOLS:-false}"
 
 # Go runtime + tools
 GO_VERSION="go1.26.2"
+DELTA_VERSION="0.19.2"
 GOPLS_VERSION="v0.21.1"
 DELVE_VERSION="v1.26.1"
 GOLANGCI_LINT_VERSION="v2.11.4"   # v2.x — module path is /v2/cmd/golangci-lint
@@ -141,12 +303,12 @@ OPEN_INTERPRETER_VERSION="0.4.3"
 # Miniconda
 MINICONDA_VERSION="py312_26.1.1-1"
 
-# rtk (Rust Token Killer) — CLI output compressor, installed from upstream .deb
+# rtk (Rust Token Killer) — CLI output compressor, installed from upstream binary package
 RTK_VERSION="v0.36.0"
 
-# .NET + PowerShell (Microsoft apt repo handles point-level updates)
+# .NET + PowerShell (Microsoft repo handles point-level updates)
 DOTNET_LTS_VERSION="10.0"   # Even majors are LTS per Microsoft's policy
-PWSH_NOTE="7.6.x"           # apt 'powershell' package tracks Microsoft's latest 7.x
+PWSH_NOTE="7.6.x"           # 'powershell' package tracks Microsoft's latest 7.x
 
 # Script supports amd64/x86_64 assets only.
 HOST_ARCH="$(uname -m)"
@@ -178,34 +340,57 @@ if [ "$OS_ID" = "ubuntu" ] || [[ " $OS_ID_LIKE " == *" ubuntu "* ]]; then
     LINUX_FAMILY="ubuntu"
 elif [ "$OS_ID" = "debian" ] || [[ " $OS_ID_LIKE " == *" debian "* ]]; then
     LINUX_FAMILY="debian"
+elif [ "$OS_ID" = "almalinux" ] || [ "$OS_ID" = "rocky" ] || [ "$OS_ID" = "rhel" ] || [[ " $OS_ID_LIKE " == *" rhel "* ]]; then
+    LINUX_FAMILY="rhel"
 else
-    print_error "Unsupported distro '${OS_ID}'. Supported families: Ubuntu, Debian."
+    print_error "Unsupported distro '${OS_ID}'. Supported families: Ubuntu, Debian, AlmaLinux/Rocky/RHEL."
     exit 1
 fi
 
-case "$LINUX_FAMILY" in
-    ubuntu)
-        if [ "$OS_VERSION" != "22.04" ] && [ "$OS_VERSION" != "24.04" ] && [ "$OS_VERSION" != "26.04" ]; then
-            print_warning "Unsupported Ubuntu version ${OS_VERSION:-unknown}. The script is validated on 22.04, 24.04, and 26.04."
-        fi
+    case "$LINUX_FAMILY" in
+        ubuntu)
+            if [ "$OS_VERSION" != "22.04" ] && [ "$OS_VERSION" != "24.04" ] && [ "$OS_VERSION" != "26.04" ]; then
+                print_warning "Unsupported Ubuntu version ${OS_VERSION:-unknown}. The script is validated on 22.04, 24.04, and 26.04."
+            fi
         ;;
     debian)
-        if [ "$OS_VERSION" != "11" ] && [ "$OS_VERSION" != "12" ]; then
-            print_warning "Unsupported Debian version ${OS_VERSION:-unknown}. The script is validated on 11 and 12."
+        if [ "$OS_VERSION" != "11" ] && [ "$OS_VERSION" != "12" ] && [ "$OS_VERSION" != "13" ]; then
+            print_warning "Unsupported Debian version ${OS_VERSION:-unknown}. The script is validated on 11, 12, and 13."
         fi
         ;;
-    *)
-        print_error "Unsupported Linux family '$LINUX_FAMILY'."
-        exit 1
-        ;;
-esac
+        rhel)
+            print_status "Detected RHEL-family distro: ${OS_ID:-unknown} ${OS_VERSION:-unknown}."
+            if [[ "$OS_VERSION" != 10* ]]; then
+                print_warning "Unsupported RHEL-family version ${OS_VERSION:-unknown}. Current support target: 10."
+            fi
+            ;;
+        *)
+            print_error "Unsupported Linux family '$LINUX_FAMILY'."
+            exit 1
+            ;;
+    esac
 
-if [ -z "$OS_CODENAME" ]; then
+if [ "$LINUX_FAMILY" = "rhel" ]; then
+    if command -v dnf >/dev/null 2>&1; then
+        PKG_MANAGER="dnf"
+    elif command -v yum >/dev/null 2>&1; then
+        PKG_MANAGER="yum"
+    else
+        print_error "RHEL-family system detected, but neither dnf nor yum was found."
+        exit 1
+    fi
+fi
+
+if [ -z "$OS_CODENAME" ] && [ "$LINUX_FAMILY" != "rhel" ]; then
     print_error "VERSION_CODENAME is missing from /etc/os-release. A codename is required for third-party repos."
     exit 1
 fi
 
-print_status "Detected ${LINUX_FAMILY^} (${OS_ID:-unknown} ${OS_VERSION:-unknown}, codename: ${OS_CODENAME})"
+if [ "$LINUX_FAMILY" = "rhel" ]; then
+    print_status "Detected ${LINUX_FAMILY^} (${OS_ID:-unknown} ${OS_VERSION:-unknown})"
+else
+    print_status "Detected ${LINUX_FAMILY^} (${OS_ID:-unknown} ${OS_VERSION:-unknown}, codename: ${OS_CODENAME})"
+fi
 
 # --- Check root ---
 if [ "$EUID" -ne 0 ]; then
@@ -221,16 +406,24 @@ echo "========================================="
 echo ""
 
 # ============================================================
-# Register all third-party apt repos up front so one apt update
-# covers them all. Without this, each install section would trigger
-# its own apt update (Adoptium, GitHub CLI, Microsoft, Caddy) —
-# that's 4 extra mirror round-trips for no benefit.
+# Register all third-party repos up front so one index refresh covers
+# them all. Without this, each install section can trigger its own
+# package-manager update (Adoptium, GitHub CLI, Microsoft, Caddy).
 # ============================================================
-print_status "Registering third-party apt repos (Adoptium, GitHub CLI, Microsoft, Caddy)..."
+print_status "Registering third-party repos (Adoptium, GitHub CLI, Microsoft, Caddy)..."
 
 # Prereqs for registering + verifying third-party repos
-apt install -y curl gnupg ca-certificates apt-transport-https \
-    debian-keyring debian-archive-keyring openssh-client
+if [ "$PKG_MANAGER" = "apt" ]; then
+    # Fresh containers often come without an updated APT index.
+    # Refreshing once up front avoids false "package not found" errors
+    # for bootstrap dependencies before any third-party repos are added.
+    package_update_retry
+    install_system_packages curl gnupg ca-certificates apt-transport-https \
+        debian-keyring debian-archive-keyring openssh-client
+else
+    install_system_packages curl gnupg ca-certificates openssh-clients
+    install_system_packages dnf-plugins-core
+fi
 
 # Helper for explicit, fail-fast downloads used by multiple installers.
 download_file() {
@@ -240,8 +433,8 @@ download_file() {
     curl -fsSL "$url" -o "$target"
 }
 
-is_apt_package_available() {
-    apt-cache show "$1" >/dev/null 2>&1
+is_system_package_available() {
+    pm_is_available "$1"
 }
 
 run_user_remote_script() {
@@ -278,50 +471,119 @@ install_go_cli_tool() {
     ln -sf "/home/$DEV_USER/go/bin/$binary_name" "/usr/local/bin/$binary_name" 2>/dev/null || true
 }
 
+install_delta_binary() {
+    if command -v delta >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local version=${DELTA_VERSION#v}
+    local delta_archive="delta-${version}-x86_64-unknown-linux-gnu.tar.gz"
+    local delta_url="https://github.com/dandavison/delta/releases/download/${version}/${delta_archive}"
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+
+    print_status "Installing delta ${version} from release binary..."
+    if ! curl -fsL "$delta_url" -o "$tmp_dir/delta.tar.gz"; then
+        print_warning "Could not download delta ${version} archive — please set DELTA_VERSION to a valid release and rerun"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    tar -xzf "$tmp_dir/delta.tar.gz" -C "$tmp_dir"
+    if [ -x "$tmp_dir/delta-${version}-x86_64-unknown-linux-gnu/delta" ]; then
+        install -m 755 "$tmp_dir/delta-${version}-x86_64-unknown-linux-gnu/delta" /usr/local/bin/delta
+    else
+        print_warning "Downloaded delta archive did not contain expected binary; install skipped"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    rm -rf "$tmp_dir"
+}
+
 # Adoptium (Temurin JDK) — provides temurin-<N>-jdk packages
-curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public \
-    | gpg --dearmor --yes -o /etc/apt/keyrings/adoptium.gpg
-echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${OS_CODENAME} main" \
-    > /etc/apt/sources.list.d/adoptium.list
+if [ "$PKG_MANAGER" = "apt" ]; then
+    curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public \
+        | gpg --dearmor --yes -o /etc/apt/keyrings/adoptium.gpg
+    echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${OS_CODENAME} main" \
+        > /etc/apt/sources.list.d/adoptium.list
+else
+    mkdir -p /etc/yum.repos.d
+    cat > /etc/yum.repos.d/adoptium.repo << ADOPTIUM_REPO
+[Adoptium]
+name=Adoptium
+baseurl=https://packages.adoptium.net/artifactory/rpm/rhel/${OS_VERSION%%.*}/${HOST_ARCH}
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://packages.adoptium.net/artifactory/api/gpg/key/public
+ADOPTIUM_REPO
+    rpm --import https://packages.adoptium.net/artifactory/api/gpg/key/public
+fi
 
 # GitHub CLI — provides `gh`
-curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-    | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null
-chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-    > /etc/apt/sources.list.d/github-cli.list
+if [ "$PKG_MANAGER" = "apt" ]; then
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null
+    chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list
+else
+    mkdir -p /etc/yum.repos.d
+    cat > /etc/yum.repos.d/gh-cli.repo << GH_REPO
+[github-cli]
+name=GitHub CLI
+baseurl=https://cli.github.com/packages/rpm
+enabled=1
+gpgcheck=1
+gpgkey=https://cli.github.com/packages/githubcli-archive-keyring.asc
+GH_REPO
+    rpm --import https://cli.github.com/packages/githubcli-archive-keyring.asc
+fi
 
-# Microsoft — provides powershell (the packages-microsoft-prod.deb
-# writes /etc/apt/sources.list.d/microsoft-prod.list itself)
+# Microsoft — provides powershell (the packages-microsoft-prod package
+# writes the repo file itself on both families)
 MSFT_REPO_VER="$OS_VERSION"
-if [ "$LINUX_FAMILY" = "debian" ]; then
+if [ "$LINUX_FAMILY" = "debian" ] || [ "$LINUX_FAMILY" = "rhel" ]; then
     MSFT_REPO_VER="${MSFT_REPO_VER%%.*}"
 fi
 
-download_file "https://packages.microsoft.com/config/${LINUX_FAMILY}/${MSFT_REPO_VER}/packages-microsoft-prod.deb" \
-    /tmp/packages-microsoft-prod.deb
-apt install -y /tmp/packages-microsoft-prod.deb
-rm -f /tmp/packages-microsoft-prod.deb
+if [ "$PKG_MANAGER" = "apt" ]; then
+    download_file "https://packages.microsoft.com/config/${LINUX_FAMILY}/${MSFT_REPO_VER}/packages-microsoft-prod.deb" \
+        /tmp/packages-microsoft-prod.deb
+    install_system_packages /tmp/packages-microsoft-prod.deb
+else
+    download_file "https://packages.microsoft.com/config/rhel/${MSFT_REPO_VER}/packages-microsoft-prod.rpm" \
+        /tmp/packages-microsoft-prod.rpm
+    install_system_packages /tmp/packages-microsoft-prod.rpm
+    sed -i 's/^repo_gpgcheck=1/repo_gpgcheck=0/' /etc/yum.repos.d/*microsoft*.repo /etc/yum.repos.d/*prod*.repo 2>/dev/null || true
+fi
+rm -f /tmp/packages-microsoft-prod.deb /tmp/packages-microsoft-prod.rpm
 
 # Caddy (Cloudsmith stable) — provides caddy
-curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
-    | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
-    > /etc/apt/sources.list.d/caddy-stable.list
+if [ "$PKG_MANAGER" = "apt" ]; then
+    curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+        | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+        > /etc/apt/sources.list.d/caddy-stable.list
+else
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/setup.rpm.sh | bash
+    sed -i 's/^repo_gpgcheck=1/repo_gpgcheck=0/' /etc/yum.repos.d/caddy-stable*.repo 2>/dev/null || true
+fi
 
-# One update for all four repos
-apt_update_retry
+# One update for all repos
+package_update_retry
 
 if [ "$RUN_UPGRADE" = "true" ]; then
-    print_status "Running apt upgrade (RUN_UPGRADE=true)..."
-    apt upgrade -y
+    print_status "Running package upgrade (RUN_UPGRADE=true)..."
+    pm_upgrade
 fi
 
 # --- Save pre-existing package list (first run only) ---
 MANIFEST_DIR="/var/lib/vps-setup"
 mkdir -p "$MANIFEST_DIR"
 if [ ! -f "$MANIFEST_DIR/pre-existing-packages.list" ]; then
-    dpkg-query -W -f='${Package}\n' | sort > "$MANIFEST_DIR/pre-existing-packages.list"
+    list_installed_packages | sort > "$MANIFEST_DIR/pre-existing-packages.list"
     print_status "Saved pre-existing package list to $MANIFEST_DIR/pre-existing-packages.list"
 fi
 
@@ -334,7 +596,11 @@ if id "$DEV_USER" &>/dev/null; then
     print_status "User '$DEV_USER' already exists"
 else
     print_status "Creating user '$DEV_USER' (no sudo, no root access)..."
-    adduser --disabled-password --gecos "Claude Code Dev User" "$DEV_USER"
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        adduser --disabled-password --gecos "Claude Code Dev User" "$DEV_USER"
+    else
+        useradd -m -c "Claude Code Dev User" -s /bin/bash "$DEV_USER"
+    fi
 fi
 
 # Ensure no password login — SSH key auth only.
@@ -346,7 +612,11 @@ passwd -l "$DEV_USER" >/dev/null 2>&1 || true
 print_status "Password locked for '$DEV_USER' — SSH key auth only"
 
 # Ensure dev user is NOT in sudo group
-deluser "$DEV_USER" sudo 2>/dev/null || true
+if [ "$PKG_MANAGER" = "apt" ]; then
+    deluser "$DEV_USER" sudo 2>/dev/null || true
+else
+    gpasswd -d "$DEV_USER" wheel 2>/dev/null || true
+fi
 
 # Create workspace directory
 mkdir -p /home/$DEV_USER/projects
@@ -401,7 +671,7 @@ print_status "SSH host key checking is set to accept-new for root and dev"
 
 # Give dev user access to common dev ports (no sudo needed for 1024+)
 # Also allow git, curl, wget without sudo
-apt install -y git curl wget
+install_system_packages git curl wget
 
 # Git defaults — identity set later by: setup-github (pulls from GitHub)
 su - "$DEV_USER" -c 'git config --global init.defaultBranch main'
@@ -411,18 +681,32 @@ print_status "User '$DEV_USER' created — no sudo, SSH keys copied, workspace r
 # 1. ClamAV - Antivirus
 # ============================================================
 print_status "Installing ClamAV..."
-apt install -y clamav clamav-daemon clamav-freshclam
+if [ "$PKG_MANAGER" != "apt" ] && ! pm_is_available clamav; then
+    install_system_packages epel-release
+    package_update_retry
+fi
+install_system_packages clamav clamav-daemon clamav-freshclam
 
 # Stop freshclam temporarily to update definitions manually
-systemctl stop clamav-freshclam 2>/dev/null || true
+if systemctl list-unit-files --type=service | grep -q '^clamav-freshclam.service'; then
+    systemctl stop clamav-freshclam 2>/dev/null || true
+fi
 print_status "Updating ClamAV virus definitions (this may take a minute)..."
 freshclam || print_warning "freshclam update had warnings — this is usually fine on first run"
-systemctl enable clamav-freshclam
-systemctl start clamav-freshclam
-systemctl enable clamav-daemon
-systemctl start clamav-daemon
+if systemctl list-unit-files --type=service | grep -q '^clamav-freshclam.service'; then
+    systemctl enable clamav-freshclam
+    systemctl start clamav-freshclam
+fi
+if systemctl list-unit-files --type=service | grep -q '^clamav-daemon.service'; then
+    systemctl enable clamav-daemon
+    systemctl start clamav-daemon
+elif systemctl list-unit-files --type=service | grep -q '^clamd.service'; then
+    systemctl enable clamd
+    systemctl start clamd
+fi
 
 # Create daily scan cron job
+mkdir -p /etc/cron.daily
 cat > /etc/cron.daily/clamav-scan << 'CRON'
 #!/bin/bash
 LOG="/var/log/clamav/daily-scan.log"
@@ -462,7 +746,7 @@ LOGROTATE
 # 2. rkhunter - Rootkit Scanner
 # ============================================================
 print_status "Installing rkhunter..."
-apt install -y rkhunter
+install_system_packages rkhunter
 
 # Update rkhunter database
 rkhunter --update || print_warning "rkhunter update had warnings — usually fine"
@@ -480,40 +764,60 @@ chmod +x /etc/cron.weekly/rkhunter-scan
 print_status "rkhunter installed — weekly scans enabled"
 
 # ============================================================
-# 3. UFW - Firewall
+# 3. Firewall (Ubuntu/Debian: UFW, RHEL: firewalld)
 # ============================================================
-print_status "Configuring UFW firewall..."
-apt install -y ufw
+if [ "$PKG_MANAGER" = "apt" ]; then
+    print_status "Configuring UFW firewall..."
+    install_system_packages ufw
 
-# Default policies
-ufw default deny incoming
-ufw default allow outgoing
+    # Default policies
+    ufw default deny incoming
+    ufw default allow outgoing
 
-# Allow SSH (important! don't lock yourself out)
-ufw allow 22/tcp comment 'SSH'
+    # Allow SSH (important! don't lock yourself out)
+    ufw allow 22/tcp comment 'SSH'
 
-# Allow mosh (UDP 60000-61000, one port per concurrent session)
-ufw allow 60000:61000/udp comment 'mosh'
+    # Allow mosh (UDP 60000-61000, one port per concurrent session)
+    ufw allow 60000:61000/udp comment 'mosh'
 
-# Allow HTTP/HTTPS — needed by Caddy (installed later in this script)
-# to serve sites and to solve ACME HTTP-01 challenges for auto-TLS.
-ufw allow 80/tcp comment 'HTTP (Caddy)'
-ufw allow 443/tcp comment 'HTTPS (Caddy)'
+    # Allow HTTP/HTTPS — needed by Caddy (installed later in this script)
+    # to serve sites and to solve ACME HTTP-01 challenges for auto-TLS.
+    ufw allow 80/tcp comment 'HTTP (Caddy)'
+    ufw allow 443/tcp comment 'HTTPS (Caddy)'
 
-# Enable firewall (--force skips the interactive "may disrupt existing
-# ssh connections" confirmation; safe because SSH + mosh rules are
-# already above this line)
-ufw --force enable
-ufw status verbose
+    # Enable firewall (--force skips the interactive "may disrupt existing
+    # ssh connections" confirmation; safe because SSH + mosh rules are
+    # already above this line)
+    ufw --force enable
+    ufw status verbose
 
-print_status "UFW enabled — SSH (22), mosh (60000-61000/udp), HTTP (80), HTTPS (443) allowed"
-print_warning "If you need other ports, run: sudo ufw allow <port>/tcp"
+    print_status "UFW enabled — SSH (22), mosh (60000-61000/udp), HTTP (80), HTTPS (443) allowed"
+    print_warning "If you need other ports, run: sudo ufw allow <port>/tcp"
+else
+    print_status "Configuring firewalld firewall..."
+    install_system_packages firewalld
+    FIREWALL_ZONE="${FIREWALL_ZONE:-$(firewall-cmd --get-default-zone 2>/dev/null || echo public)}"
+    systemctl enable firewalld
+    systemctl start firewalld
+
+    if firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-service=ssh
+        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-port=60000-61000/udp
+        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-service=http
+        firewall-cmd --permanent --zone="$FIREWALL_ZONE" --add-service=https
+        firewall-cmd --reload
+        print_status "firewalld enabled for zone '$FIREWALL_ZONE' with SSH, mosh (60000-61000/udp), HTTP, HTTPS"
+    else
+        print_warning "firewalld is not running; skipping live firewall rule application"
+    fi
+    print_warning "If you need other ports, run: sudo firewall-cmd --permanent --zone=$FIREWALL_ZONE --add-port <port>/tcp && sudo firewall-cmd --reload"
+fi
 
 # ============================================================
 # 4. fail2ban - Brute Force Protection
 # ============================================================
 print_status "Installing fail2ban..."
-apt install -y fail2ban
+install_system_packages fail2ban
 
 # Create local config (overrides without touching defaults)
 cat > /etc/fail2ban/jail.local << 'JAIL'
@@ -542,15 +846,20 @@ print_status "fail2ban installed — bans IPs after 3 failed SSH attempts for 1 
 # 5. mosh - Mobile shell (survives roaming / flaky connections)
 # ============================================================
 # Mosh initiates over SSH (existing key auth — no extra credentials) and
-# then switches to UDP on a port in the 60000-61000 range that UFW
-# opened above. Client connects with: mosh dev@<vps-ip>
+# then switches to UDP on a port in the 60000-61000 range that the firewall
+# rules opened above. Client connects with: mosh dev@<vps-ip>
 print_status "Installing mosh..."
-apt install -y mosh
+install_system_packages mosh
 # Best-effort ensure UTF-8 locale (mosh refuses to start without it)
 if ! locale -a 2>/dev/null | grep -qiE '^(C\.UTF-8|en_US\.utf-?8)$'; then
-    apt install -y locales
-    locale-gen en_US.UTF-8 2>/dev/null || true
-    update-locale LANG=en_US.UTF-8 2>/dev/null || true
+    install_system_packages locales
+    if [ "$PKG_MANAGER" = "apt" ]; then
+        locale-gen en_US.UTF-8 2>/dev/null || true
+        update-locale LANG=en_US.UTF-8 2>/dev/null || true
+    else
+        localedef -i en_US -f UTF-8 en_US.UTF-8 2>/dev/null || true
+        export LANG="en_US.UTF-8"
+    fi
 fi
 print_status "mosh installed — connect with: mosh ${DEV_USER}@<vps-ip>"
 
@@ -558,7 +867,7 @@ print_status "mosh installed — connect with: mosh ${DEV_USER}@<vps-ip>"
 # 6. tmux - Session Persistence (optimized for Termius mobile)
 # ============================================================
 print_status "Installing tmux..."
-apt install -y tmux
+install_system_packages tmux
 
 # Create tmux config for dev user (mobile-optimized)
 cat > /home/$DEV_USER/.tmux.conf << 'TMUX'
@@ -952,18 +1261,27 @@ DEV_APT_PKGS=(
 )
 
 for pkg in yq git-delta; do
-    if is_apt_package_available "$pkg"; then
+    if is_system_package_available "$pkg"; then
         DEV_APT_PKGS+=("$pkg")
     else
-        print_warning "Package '$pkg' is unavailable in apt on this OS; installing via fallback installer later"
+        print_warning "Package '$pkg' is unavailable in $PKG_MANAGER on this OS; installing via fallback installer later"
     fi
 done
 
-apt install -y "${DEV_APT_PKGS[@]}"
+install_system_packages --optional "${DEV_APT_PKGS[@]}"
 
 # Symlink fd and bat (Debian/Ubuntu package names differ)
-ln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
-ln -sf /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true
+if command -v fdfind >/dev/null 2>&1; then
+    ln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
+elif command -v fd >/dev/null 2>&1; then
+    ln -sf /usr/bin/fd /usr/local/bin/fd 2>/dev/null || true
+fi
+
+if command -v batcat >/dev/null 2>&1; then
+    ln -sf /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true
+elif command -v bat >/dev/null 2>&1; then
+    ln -sf /usr/bin/bat /usr/local/bin/bat 2>/dev/null || true
+fi
 
 # ── Go (pinned tarball from go.dev) ─────────────────────
 print_status "Installing Go ${GO_VERSION}..."
@@ -993,17 +1311,17 @@ su - "$DEV_USER" -c "export PATH=/usr/local/go/bin:\$HOME/go/bin:\$PATH && expor
     go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
 
 install_go_cli_tool yq github.com/mikefarah/yq/v4
-install_go_cli_tool delta github.com/dandavison/delta/cmd/delta
+install_delta_binary
 
 print_status "Go ${GO_VERSION} + gopls, delve, golangci-lint, air, goimports, govulncheck installed"
 
 # ── Java (Eclipse Temurin via Adoptium, pinned meta-package) ──
-# Adoptium apt repo was registered up top; here we just install.
+# Adoptium repo was registered up top; here we just install.
 print_status "Installing Java (${TEMURIN_PKG})..."
-apt install -y "$TEMURIN_PKG"
+install_system_packages "$TEMURIN_PKG"
 
-# Install Maven (apt handles version) and pinned Gradle
-apt install -y maven
+# Install Maven (package manager handles versioning) and pinned Gradle
+install_system_packages maven
 curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip
 # Clean up old Gradle versions before extracting new
 find /opt -maxdepth 1 -name 'gradle-*' -type d \
@@ -1037,6 +1355,12 @@ else
 fi
 
 JAVA_HOME_PATH="/usr/lib/jvm/${TEMURIN_PKG}-${JAVA_HOME_ARCH}"
+if [ "$PKG_MANAGER" = "dnf" ] || [ "$PKG_MANAGER" = "yum" ]; then
+    JAVA_BIN_PATH="$(command -v java || true)"
+    if [ -n "$JAVA_BIN_PATH" ]; then
+        JAVA_HOME_PATH="$(readlink -f "$JAVA_BIN_PATH" | sed 's#/bin/java$##')"
+    fi
+fi
 sed -i '/# --- Java START ---/,/# --- Java END ---/d' /home/$DEV_USER/.bashrc
 cat >> /home/$DEV_USER/.bashrc << JAVAENV
 
@@ -1092,13 +1416,14 @@ run_user_remote_script "$DEV_USER" "https://bun.sh/install" "${BUN_VERSION}"
 print_status "${BUN_VERSION} installed (binary at ~/.bun/bin/bun)"
 
 # ── Python (system + pyenv for version management) ─────
+# Install pinned Python via pyenv + pinned pip packages.
 print_status "Installing Python toolchain..."
 
 # Python build dependencies
-apt install -y python3 python3-pip python3-venv python3-dev \
+install_system_packages python3 python3-pip python3-venv python3-dev \
     libffi-dev libbz2-dev libreadline-dev libsqlite3-dev \
     libncursesw5-dev xz-utils tk-dev libxml2-dev libxmlsec1-dev \
-    liblzma-dev zlib1g-dev
+    liblzma-dev zlib1g-dev patch
 
 # Install or update pyenv for dev user
 if [ -d "/home/$DEV_USER/.pyenv" ]; then
@@ -1194,7 +1519,7 @@ print_status "Miniconda installed at /opt/miniconda3 (auto_activate_base=false)"
 
 # ── Common CLI tools for Claude Code ────────────────────
 # These help Claude Code work more effectively
-apt install -y \
+install_system_packages \
     shellcheck \
     make \
     cmake \
@@ -1203,33 +1528,55 @@ apt install -y \
     postgresql-client \
     inotify-tools
 
+if ! command -v redis-cli >/dev/null 2>&1 && command -v valkey-cli >/dev/null 2>&1; then
+    ln -sf "$(command -v valkey-cli)" /usr/local/bin/redis-cli
+fi
+
 # ── rtk (Rust Token Killer) — CLI output compressor ─────
-# Installs the upstream .deb via `apt install ./file.deb` so apt
-# auto-resolves any runtime dependencies instead of dpkg erroring out.
-# dpkg handles upgrades cleanly on rerun via the normal Packages db.
 print_status "Installing rtk ${RTK_VERSION}..."
-RTK_DEB_FILE="rtk_${RTK_VERSION#v}-1_${RTK_DEB_ARCH}.deb"
-download_file "https://github.com/rtk-ai/rtk/releases/download/${RTK_VERSION}/${RTK_DEB_FILE}" /tmp/rtk.deb
-apt install -y /tmp/rtk.deb
-rm /tmp/rtk.deb
-print_status "rtk ${RTK_VERSION} installed"
+RTK_PKG_EXT="deb"
+RTK_PKG_ARCH="$RTK_DEB_ARCH"
+if [ "$PKG_MANAGER" != "apt" ]; then
+    RTK_PKG_EXT="rpm"
+    RTK_PKG_ARCH="x86_64"
+fi
+RTK_PKG_FILE="rtk_${RTK_VERSION#v}-1_${RTK_PKG_ARCH}.${RTK_PKG_EXT}"
+RTK_PKG_PATH="/tmp/${RTK_PKG_FILE}"
+if download_file "https://github.com/rtk-ai/rtk/releases/download/${RTK_VERSION}/${RTK_PKG_FILE}" "$RTK_PKG_PATH"; then
+    if pm_install "$RTK_PKG_PATH"; then
+        print_status "rtk ${RTK_VERSION} installed"
+    else
+        print_warning "rtk ${RTK_VERSION} package is incompatible with this OS; skipping"
+        if [ "$PKG_MANAGER" = "apt" ]; then
+            apt --fix-broken install -y >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$RTK_PKG_PATH"
+else
+    print_warning "Could not download rtk_${RTK_VERSION#v} for ${PKG_MANAGER}; skipping"
+fi
 
 # ── GitHub CLI (gh) — always add repo + install/upgrade ──
-# GitHub CLI apt repo was registered up top; here we just install.
+# GitHub CLI repo was registered up top; here we just install.
 print_status "Installing/updating GitHub CLI..."
-apt install -y gh
+install_system_packages gh
 print_status "GitHub CLI (gh) installed"
 
-# ── PowerShell (apt) + .NET SDK LTS (official installer) ──
-# PowerShell lives in Microsoft's apt repo, and .NET install is done via
+# ── PowerShell + .NET SDK LTS (official installer) ──
+# PowerShell lives in Microsoft repo, and .NET install is done via
 # Microsoft's official dotnet-install.sh for consistent behavior across Ubuntu
 # and Debian.
 # which pulls signed binaries from dot.net/v1 and is version-pinned by
 # --channel. PowerShell stays on apt since Ubuntu and Debian don't ship it.
 print_status "Installing .NET ${DOTNET_LTS_VERSION} LTS + PowerShell..."
 
-# Microsoft apt repo was registered up top; PowerShell is a plain install.
-apt install -y powershell
+# Microsoft repo was registered up top; PowerShell is installed when the
+# repo publishes a package for this OS release.
+if is_system_package_available powershell; then
+    install_system_packages powershell
+else
+    print_warning "PowerShell package is unavailable for this OS release; skipping"
+fi
 
 # .NET SDK via dotnet-install.sh — installs to /usr/share/dotnet, then
 # symlink exposes it system-wide so both root and $DEV_USER get `dotnet`
@@ -1244,14 +1591,14 @@ ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
 print_status ".NET $(/usr/local/bin/dotnet --version 2>/dev/null || echo "${DOTNET_LTS_VERSION}.x") + PowerShell $(pwsh --version 2>/dev/null | head -1 || echo "${PWSH_NOTE}") installed"
 
 # ── Caddy (auto-HTTPS reverse proxy / web server) ───────
-# Installed from Cloudsmith's official Caddy stable apt repo. Caddy
+# Installed from Cloudsmith's official Caddy stable repository. Caddy
 # handles Let's Encrypt / ZeroSSL certs automatically on first request
 # to a configured domain (no certbot needed). Config: /etc/caddy/Caddyfile.
 # Default install serves a welcome page on :80 until the Caddyfile is
-# edited. UFW already opened 80/tcp + 443/tcp above.
-# Caddy apt repo was registered up top; here we just install + enable.
+# edited. Firewall for SSH/HTTP/HTTPS was already opened above.
+# Caddy repo was registered up top; here we just install + enable.
 print_status "Installing Caddy..."
-apt install -y caddy
+install_system_packages caddy
 systemctl enable caddy
 systemctl restart caddy
 print_status "Caddy $(caddy version 2>/dev/null | awk '{print $1}' || echo installed) — edit /etc/caddy/Caddyfile, then: systemctl reload caddy"
@@ -1396,7 +1743,7 @@ print_status "All dev toolchains installed + shell customization applied to root
 
 # --- Write package manifest ---
 CURRENT_PKGS=$(mktemp)
-dpkg-query -W -f='${Package}\n' | sort > "$CURRENT_PKGS"
+list_installed_packages | sort > "$CURRENT_PKGS"
 comm -13 "$MANIFEST_DIR/pre-existing-packages.list" "$CURRENT_PKGS" > "$MANIFEST_DIR/installed-packages.manifest"
 rm -f "$CURRENT_PKGS"
 
@@ -1467,7 +1814,11 @@ echo "  SECURITY"
 echo "  ─────────────────────────────────────────"
 echo "  ClamAV     : Active — daily scans at midnight"
 echo "  rkhunter   : Active — weekly scans"
-echo "  UFW        : Active — SSH (22/tcp), mosh (60000-61000/udp), HTTP (80/tcp), HTTPS (443/tcp)"
+if [ "$PKG_MANAGER" = "apt" ]; then
+    echo "  Firewall   : UFW active — SSH (22/tcp), mosh (60000-61000/udp), HTTP (80/tcp), HTTPS (443/tcp)"
+else
+    echo "  Firewall   : firewalld active (zone: ${FIREWALL_ZONE:-public}) — SSH, mosh (60000-61000/udp), HTTP, HTTPS"
+fi
 echo "  fail2ban   : Active — SSH brute-force protection"
 echo "  mosh       : Installed — connect with: mosh ${DEV_USER}@<vps-ip>"
 echo ""
@@ -1490,7 +1841,7 @@ if [ "$INSTALL_AI_AGENT_TOOLS" = "true" ]; then
 fi
 echo "  Miniconda  : ${MINICONDA_VERSION}  (/opt/miniconda3, auto_activate_base=false)"
 echo "  .NET LTS   : ${DOTNET_LTS_VERSION}  (via dotnet-install.sh, /usr/share/dotnet)"
-echo "  PowerShell : pwsh (tracks Microsoft apt, latest 7.x)"
+echo "  PowerShell : pwsh (tracks Microsoft repo, latest 7.x)"
 echo "  Caddy      : $(caddy version 2>/dev/null | awk '{print $1}' || echo installed) — auto-HTTPS, edit /etc/caddy/Caddyfile"
 echo "  Extras     : ripgrep, fd, bat, jq, htop, shellcheck, rtk ${RTK_VERSION}"
 echo "  DEV TOOLS"
@@ -1538,8 +1889,13 @@ echo "  Useful commands:"
 echo "  ─────────────────────────────────────────"
 echo "  Manual virus scan  : sudo clamscan -r -i /path"
 echo "  Rootkit check      : sudo rkhunter --check"
-echo "  Firewall status    : sudo ufw status"
-echo "  Open a port        : sudo ufw allow <port>/tcp"
+if [ "$PKG_MANAGER" = "apt" ]; then
+    echo "  Firewall status    : sudo ufw status"
+    echo "  Open a port        : sudo ufw allow <port>/tcp"
+else
+    echo "  Firewall status    : sudo firewall-cmd --get-active-zones"
+    echo "  Open a port        : sudo firewall-cmd --permanent --zone=${FIREWALL_ZONE:-public} --add-port <port>/tcp && sudo firewall-cmd --reload"
+fi
 echo "  Banned IPs         : sudo fail2ban-client status sshd"
 echo "  Unban an IP        : sudo fail2ban-client set sshd unbanip <IP>"
 echo ""
